@@ -1561,7 +1561,7 @@ class RequestHandler extends AsyncResource {
         throw new InvalidArgumentError('invalid callback')
       }
 
-      if (highWaterMark && (typeof highWaterMark !== 'number' || highWaterMark < 0)) {
+      if (highWaterMark != null && (!Number.isFinite(highWaterMark) || highWaterMark < 0)) {
         throw new InvalidArgumentError('invalid highWaterMark')
       }
 
@@ -2919,17 +2919,62 @@ class MemoryCacheStore extends EventEmitter {
 }
 
 function findEntry (key, entries, now) {
-  return entries.find((entry) => (
-    entry.deleteAt > now &&
-    entry.method === key.method &&
-    (entry.vary == null || Object.keys(entry.vary).every(headerName => {
-      if (entry.vary[headerName] === null) {
-        return key.headers[headerName] === undefined
-      }
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]
+    if (
+      entry.deleteAt > now &&
+      entry.method === key.method &&
+      varyMatches(key, entry)
+    ) {
+      return entry
+    }
+  }
+}
 
-      return entry.vary[headerName] === key.headers[headerName]
-    }))
-  ))
+function varyMatches (key, entry) {
+  if (entry.vary == null) {
+    return true
+  }
+
+  for (const headerName in entry.vary) {
+    if (Object.hasOwn(entry.vary, headerName) && !headerValueEquals(key.headers?.[headerName], entry.vary[headerName])) {
+      return false
+    }
+  }
+
+  return true
+}
+
+/**
+ * @param {string|string[]|null|undefined} lhs
+ * @param {string|string[]|null|undefined} rhs
+ * @returns {boolean}
+ */
+function headerValueEquals (lhs, rhs) {
+  if (lhs == null && rhs == null) {
+    return true
+  }
+
+  if ((lhs == null && rhs != null) ||
+      (lhs != null && rhs == null)) {
+    return false
+  }
+
+  if (Array.isArray(lhs) && Array.isArray(rhs)) {
+    if (lhs.length !== rhs.length) {
+      return false
+    }
+
+    for (let i = 0; i < lhs.length; i++) {
+      if (lhs[i] !== rhs[i]) {
+        return false
+      }
+    }
+
+    return true
+  }
+
+  return lhs === rhs
 }
 
 module.exports = MemoryCacheStore
@@ -3159,7 +3204,7 @@ module.exports = class SqliteCacheStore {
           SELECT
             id
           FROM cacheInterceptorV${VERSION}
-          ORDER BY cachedAt DESC
+          ORDER BY cachedAt ASC
           LIMIT ?
         )
       `)
@@ -3226,7 +3271,6 @@ module.exports = class SqliteCacheStore {
         existingValue.id
       )
     } else {
-      this.#prune()
       // New response, let's insert it
       this.#insertValueQuery.run(
         url,
@@ -3242,6 +3286,7 @@ module.exports = class SqliteCacheStore {
         value.cachedAt,
         value.staleAt
       )
+      this.#prune()
     }
   }
 
@@ -3352,7 +3397,7 @@ module.exports = class SqliteCacheStore {
     const now = Date.now()
     for (const value of values) {
       if (now >= value.deleteAt && !canBeExpired) {
-        return undefined
+        continue
       }
 
       let matches = true
@@ -3397,7 +3442,13 @@ function headerValueEquals (lhs, rhs) {
       return false
     }
 
-    return lhs.every((x, i) => x === rhs[i])
+    for (let i = 0; i < lhs.length; i++) {
+      if (lhs[i] !== rhs[i]) {
+        return false
+      }
+    }
+
+    return true
   }
 
   return lhs === rhs
@@ -3448,6 +3499,22 @@ const SessionCache = class WeakSessionCache {
   set (sessionKey, session) {
     if (this._maxCachedSessions === 0) {
       return
+    }
+
+    if (this._sessionCache.has(sessionKey)) {
+      this._sessionCache.delete(sessionKey)
+    } else if (this._sessionCache.size >= this._maxCachedSessions) {
+      for (const [key, ref] of this._sessionCache) {
+        if (ref.deref() === undefined) {
+          this._sessionCache.delete(key)
+          return
+        }
+      }
+
+      const oldest = this._sessionCache.keys().next()
+      if (!oldest.done) {
+        this._sessionCache.delete(oldest.value)
+      }
     }
 
     this._sessionCache.set(sessionKey, new WeakRef(session))
@@ -4455,6 +4522,21 @@ const { headerNameLowerCasedRecord } = __nccwpck_require__(9315)
 // Verifies that a given path is valid does not contain control chars \x00 to \x20
 const invalidPathRegex = /[^\u0021-\u00ff]/
 
+function isValidContentLengthHeaderValue (val) {
+  if (typeof val !== 'string' || val.length === 0) {
+    return false
+  }
+
+  for (let i = 0; i < val.length; i++) {
+    const charCode = val.charCodeAt(i)
+    if (charCode < 48 || charCode > 57) {
+      return false
+    }
+  }
+
+  return true
+}
+
 const kHandler = Symbol('handler')
 
 class Request {
@@ -4803,7 +4885,13 @@ function processHeader (request, key, val) {
       } else if (typeof val[i] === 'object') {
         throw new InvalidArgumentError(`invalid ${key} header`)
       } else {
-        arr.push(`${val[i]}`)
+        // Coerce primitives (and reject unsafe coercions such as functions
+        // with a crafted toString/Symbol.toPrimitive).
+        const str = `${val[i]}`
+        if (!isValidHeaderValue(str)) {
+          throw new InvalidArgumentError(`invalid ${key} header`)
+        }
+        arr.push(str)
       }
     }
     val = arr
@@ -4814,7 +4902,12 @@ function processHeader (request, key, val) {
   } else if (val === null) {
     val = ''
   } else {
+    // Coerce primitives (and reject unsafe coercions such as functions
+    // with a crafted toString/Symbol.toPrimitive).
     val = `${val}`
+    if (!isValidHeaderValue(val)) {
+      throw new InvalidArgumentError(`invalid ${key} header`)
+    }
   }
 
   if (headerName === 'host') {
@@ -4830,10 +4923,10 @@ function processHeader (request, key, val) {
     if (request.contentLength !== null) {
       throw new InvalidArgumentError('duplicate content-length header')
     }
-    request.contentLength = parseInt(val, 10)
-    if (!Number.isFinite(request.contentLength)) {
+    if (!isValidContentLengthHeaderValue(val)) {
       throw new InvalidArgumentError('invalid content-length header')
     }
+    request.contentLength = parseInt(val, 10)
   } else if (request.contentType === null && headerName === 'content-type') {
     request.contentType = val
     request.headers.push(key, val)
@@ -4881,6 +4974,7 @@ const { debuglog } = __nccwpck_require__(7975)
 const { parseAddress } = __nccwpck_require__(6440)
 
 const debug = debuglog('undici:socks5')
+const EMPTY_BUFFER = Buffer.alloc(0)
 
 // SOCKS5 constants
 const SOCKS_VERSION = 0x05
@@ -4925,6 +5019,7 @@ const STATES = {
   INITIAL: 'initial',
   HANDSHAKING: 'handshaking',
   AUTHENTICATING: 'authenticating',
+  AUTHENTICATED: 'authenticated',
   CONNECTING: 'connecting',
   CONNECTED: 'connected',
   ERROR: 'error',
@@ -4946,7 +5041,10 @@ class Socks5Client extends EventEmitter {
     this.socket = socket
     this.options = options
     this.state = STATES.INITIAL
-    this.buffer = Buffer.alloc(0)
+    this.buffer = EMPTY_BUFFER
+    this.onSocketData = this.onData.bind(this)
+    this.onSocketError = this.onError.bind(this)
+    this.onSocketClose = this.onClose.bind(this)
 
     // Authentication settings
     this.authMethods = []
@@ -4956,9 +5054,9 @@ class Socks5Client extends EventEmitter {
     this.authMethods.push(AUTH_METHODS.NO_AUTH)
 
     // Socket event handlers
-    this.socket.on('data', this.onData.bind(this))
-    this.socket.on('error', this.onError.bind(this))
-    this.socket.on('close', this.onClose.bind(this))
+    this.socket.on('data', this.onSocketData)
+    this.socket.on('error', this.onSocketError)
+    this.socket.on('close', this.onSocketClose)
   }
 
   /**
@@ -5013,6 +5111,11 @@ class Socks5Client extends EventEmitter {
     }
   }
 
+  markAuthenticated () {
+    this.state = STATES.AUTHENTICATED
+    this.emit('authenticated')
+  }
+
   /**
    * Start the SOCKS5 handshake
    */
@@ -5063,7 +5166,7 @@ class Socks5Client extends EventEmitter {
     debug('server selected auth method', method)
 
     if (method === AUTH_METHODS.NO_AUTH) {
-      this.emit('authenticated')
+      this.markAuthenticated()
     } else if (method === AUTH_METHODS.USERNAME_PASSWORD) {
       this.state = STATES.AUTHENTICATING
       this.sendAuthRequest()
@@ -5128,7 +5231,7 @@ class Socks5Client extends EventEmitter {
 
     this.buffer = this.buffer.subarray(2)
     debug('authentication successful')
-    this.emit('authenticated')
+    this.markAuthenticated()
   }
 
   /**
@@ -5137,8 +5240,12 @@ class Socks5Client extends EventEmitter {
    * @param {number} port - Target port
    */
   connect (address, port) {
-    if (this.state === STATES.CONNECTED) {
-      throw new InvalidArgumentError('Already connected')
+    if (this.state === STATES.CONNECTING || this.state === STATES.CONNECTED) {
+      throw new InvalidArgumentError('Connection already in progress')
+    }
+
+    if (this.state !== STATES.AUTHENTICATED) {
+      throw new InvalidArgumentError('Client must be authenticated before CONNECT')
     }
 
     debug('connecting to', address, port)
@@ -5237,8 +5344,9 @@ class Socks5Client extends EventEmitter {
 
     const boundPort = this.buffer.readUInt16BE(offset)
 
-    this.buffer = this.buffer.subarray(responseLength)
+    this.buffer = EMPTY_BUFFER
     this.state = STATES.CONNECTED
+    this.socket.removeListener('data', this.onSocketData)
 
     debug('connected, bound address:', boundAddress, 'port:', boundPort)
     this.emit('connected', { address: boundAddress, port: boundPort })
@@ -5335,34 +5443,43 @@ function parseAddress (address) {
  */
 function parseIPv6 (address) {
   const buffer = Buffer.alloc(16)
-  const parts = address.split(':')
-  let partIndex = 0
-  let bufferIndex = 0
+  let normalizedAddress = address
+
+  // Expand an embedded IPv4 tail into the last two IPv6 groups.
+  if (address.includes('.')) {
+    const lastColonIndex = address.lastIndexOf(':')
+    const ipv4Part = address.slice(lastColonIndex + 1)
+
+    if (net.isIPv4(ipv4Part)) {
+      const octets = ipv4Part.split('.').map(Number)
+      const high = ((octets[0] << 8) | octets[1]).toString(16)
+      const low = ((octets[2] << 8) | octets[3]).toString(16)
+      normalizedAddress = `${address.slice(0, lastColonIndex)}:${high}:${low}`
+    }
+  }
 
   // Handle compressed notation (::)
-  const doubleColonIndex = address.indexOf('::')
+  const doubleColonIndex = normalizedAddress.indexOf('::')
   if (doubleColonIndex !== -1) {
-    // Count non-empty parts
-    const nonEmptyParts = parts.filter(p => p.length > 0).length
-    const skipParts = 8 - nonEmptyParts
+    const before = normalizedAddress.slice(0, doubleColonIndex)
+    const after = normalizedAddress.slice(doubleColonIndex + 2)
+    const beforeParts = before === '' ? [] : before.split(':')
+    const afterParts = after === '' ? [] : after.split(':')
 
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i] === '' && i === doubleColonIndex / 3) {
-        // Skip empty parts for ::
-        bufferIndex += skipParts * 2
-      } else if (parts[i] !== '') {
-        const value = parseInt(parts[i], 16)
-        buffer.writeUInt16BE(value, bufferIndex)
-        bufferIndex += 2
-      }
+    let bufferIndex = 0
+    for (const part of beforeParts) {
+      buffer.writeUInt16BE(parseInt(part, 16), bufferIndex)
+      bufferIndex += 2
+    }
+    bufferIndex = 16 - afterParts.length * 2
+    for (const part of afterParts) {
+      buffer.writeUInt16BE(parseInt(part, 16), bufferIndex)
+      bufferIndex += 2
     }
   } else {
-    // No compression, parse normally
-    for (const part of parts) {
-      if (part === '') continue
-      const value = parseInt(part, 16)
-      buffer.writeUInt16BE(value, partIndex * 2)
-      partIndex++
+    const parts = normalizedAddress.split(':')
+    for (let i = 0; i < parts.length; i++) {
+      buffer.writeUInt16BE(parseInt(parts[i], 16), i * 2)
     }
   }
 
@@ -6786,7 +6903,7 @@ class Agent extends DispatcherBase {
       throw new InvalidArgumentError('maxOrigins must be a number greater than 0')
     }
 
-    super()
+    super(options)
 
     if (connect && typeof connect !== 'function') {
       connect = { ...connect }
@@ -6971,7 +7088,7 @@ class BalancedPool extends PoolBase {
       throw new InvalidArgumentError('factory must be a function.')
     }
 
-    super()
+    super(opts)
 
     this[kOptions] = { ...util.deepClone(opts) }
     this[kOptions].interceptors = opts.interceptors
@@ -7154,6 +7271,7 @@ const {
   RequestContentLengthMismatchError,
   ResponseContentLengthMismatchError,
   RequestAbortedError,
+  InvalidArgumentError,
   HeadersTimeoutError,
   HeadersOverflowError,
   SocketError,
@@ -7201,6 +7319,9 @@ const constants = __nccwpck_require__(924)
 const EMPTY_BUF = Buffer.alloc(0)
 const FastBuffer = Buffer[Symbol.species]
 const removeAllListeners = util.removeAllListeners
+const kIdleSocketValidation = Symbol('kIdleSocketValidation')
+const kIdleSocketValidationTimeout = Symbol('kIdleSocketValidationTimeout')
+const kSocketUsed = Symbol('kSocketUsed')
 
 let extractBody
 
@@ -7213,9 +7334,9 @@ function lazyllhttp () {
   let useWasmSIMD = process.arch !== 'ppc64'
   // The Env Variable UNDICI_NO_WASM_SIMD allows explicitly overriding the default behavior
   if (process.env.UNDICI_NO_WASM_SIMD === '1') {
-    useWasmSIMD = true
-  } else if (process.env.UNDICI_NO_WASM_SIMD === '0') {
     useWasmSIMD = false
+  } else if (process.env.UNDICI_NO_WASM_SIMD === '0') {
+    useWasmSIMD = true
   }
 
   if (useWasmSIMD) {
@@ -7360,6 +7481,7 @@ class Parser {
      */
     this.socket = socket
     this.timeout = null
+    this.timeoutWeakRef = new WeakRef(this)
     this.timeoutValue = null
     this.timeoutType = null
     this.statusCode = 0
@@ -7397,9 +7519,9 @@ class Parser {
 
       if (delay) {
         if (type & USE_FAST_TIMER) {
-          this.timeout = timers.setFastTimeout(onParserTimeout, delay, new WeakRef(this))
+          this.timeout = timers.setFastTimeout(onParserTimeout, delay, this.timeoutWeakRef)
         } else {
-          this.timeout = setTimeout(onParserTimeout, delay, new WeakRef(this))
+          this.timeout = setTimeout(onParserTimeout, delay, this.timeoutWeakRef)
           this.timeout?.unref()
         }
       }
@@ -7493,21 +7615,60 @@ class Parser {
           this.paused = true
           socket.unshift(data)
         } else {
-          const ptr = llhttp.llhttp_get_error_reason(this.ptr)
-          let message = ''
-          if (ptr) {
-            const len = new Uint8Array(llhttp.memory.buffer, ptr).indexOf(0)
-            message =
-              'Response does not match the HTTP/1.1 protocol (' +
-              Buffer.from(llhttp.memory.buffer, ptr, len).toString() +
-              ')'
-          }
-          throw new HTTPParserError(message, constants.ERROR[ret], data)
+          throw this.createError(ret, data)
         }
       }
     } catch (err) {
       util.destroy(socket, err)
     }
+  }
+
+  finish () {
+    assert(currentParser === null)
+    assert(this.ptr != null)
+    assert(!this.paused)
+
+    const { llhttp } = this
+
+    let ret
+
+    try {
+      currentParser = this
+      ret = llhttp.llhttp_finish(this.ptr)
+    } finally {
+      currentParser = null
+    }
+
+    if (ret === constants.ERROR.OK) {
+      return null
+    }
+
+    if (ret === constants.ERROR.PAUSED || ret === constants.ERROR.PAUSED_UPGRADE) {
+      this.paused = true
+      return null
+    }
+
+    return this.createError(ret, EMPTY_BUF)
+  }
+
+  createError (ret, data) {
+    const { llhttp, contentLength, bytesRead } = this
+
+    if (contentLength && bytesRead !== parseInt(contentLength, 10)) {
+      return new ResponseContentLengthMismatchError()
+    }
+
+    const ptr = llhttp.llhttp_get_error_reason(this.ptr)
+    let message = ''
+    if (ptr) {
+      const len = new Uint8Array(llhttp.memory.buffer, ptr).indexOf(0)
+      message =
+        'Response does not match the HTTP/1.1 protocol (' +
+        Buffer.from(llhttp.memory.buffer, ptr, len).toString() +
+        ')'
+    }
+
+    return new HTTPParserError(message, constants.ERROR[ret], data)
   }
 
   destroy () {
@@ -7541,6 +7702,11 @@ class Parser {
     const { socket, client } = this
 
     if (socket.destroyed) {
+      return -1
+    }
+
+    if (client[kRunning] === 0) {
+      util.destroy(socket, new SocketError('bad response', util.getSocketInfo(socket)))
       return -1
     }
 
@@ -7669,6 +7835,11 @@ class Parser {
     const { client, socket, headers, statusText } = this
 
     if (socket.destroyed) {
+      return -1
+    }
+
+    if (client[kRunning] === 0) {
+      util.destroy(socket, new SocketError('bad response', util.getSocketInfo(socket)))
       return -1
     }
 
@@ -7850,6 +8021,7 @@ class Parser {
     request.onComplete(headers)
 
     client[kQueue][client[kRunningIdx]++] = null
+    socket[kSocketUsed] = client[kPending] === 0
 
     if (socket[kWriting]) {
       assert(client[kRunning] === 0)
@@ -7926,6 +8098,9 @@ function connectH1 (client, socket) {
   socket[kWriting] = false
   socket[kReset] = false
   socket[kBlocking] = false
+  socket[kIdleSocketValidation] = 0
+  socket[kIdleSocketValidationTimeout] = null
+  socket[kSocketUsed] = false
   socket[kParser] = new Parser(client, socket, llhttpInstance)
 
   util.addListener(socket, 'error', onHttpSocketError)
@@ -7968,7 +8143,7 @@ function connectH1 (client, socket) {
      * @returns {boolean}
      */
     busy (request) {
-      if (socket[kWriting] || socket[kReset] || socket[kBlocking]) {
+      if (socket[kWriting] || socket[kReset] || socket[kBlocking] || socket[kIdleSocketValidation] === 1) {
         return true
       }
 
@@ -8014,8 +8189,11 @@ function onHttpSocketError (err) {
   // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
   // to the user.
   if (err.code === 'ECONNRESET' && parser.statusCode && !parser.shouldKeepAlive) {
-    // We treat all incoming data so for as a valid response.
-    parser.onMessageComplete()
+    const parserErr = parser.finish()
+    if (parserErr) {
+      this[kError] = parserErr
+      this[kClient][kOnError](parserErr)
+    }
     return
   }
 
@@ -8032,8 +8210,10 @@ function onHttpSocketEnd () {
   const parser = this[kParser]
 
   if (parser.statusCode && !parser.shouldKeepAlive) {
-    // We treat all incoming data so far as a valid response.
-    parser.onMessageComplete()
+    const parserErr = parser.finish()
+    if (parserErr) {
+      util.destroy(this, parserErr)
+    }
     return
   }
 
@@ -8043,10 +8223,11 @@ function onHttpSocketEnd () {
 function onHttpSocketClose () {
   const parser = this[kParser]
 
+  clearIdleSocketValidation(this)
+
   if (parser) {
     if (!this[kError] && parser.statusCode && !parser.shouldKeepAlive) {
-      // We treat all incoming data so far as a valid response.
-      parser.onMessageComplete()
+      this[kError] = parser.finish() || this[kError]
     }
 
     this[kParser].destroy()
@@ -8090,6 +8271,28 @@ function onSocketClose () {
   this[kClosed] = true
 }
 
+function clearIdleSocketValidation (socket) {
+  if (socket[kIdleSocketValidationTimeout]) {
+    clearTimeout(socket[kIdleSocketValidationTimeout])
+    socket[kIdleSocketValidationTimeout] = null
+  }
+
+  socket[kIdleSocketValidation] = 0
+}
+
+function scheduleIdleSocketValidation (client, socket) {
+  socket[kIdleSocketValidation] = 1
+  socket[kIdleSocketValidationTimeout] = setTimeout(() => {
+    socket[kIdleSocketValidationTimeout] = null
+    socket[kIdleSocketValidation] = 2
+
+    if (client[kSocket] === socket && !socket.destroyed) {
+      client[kResume]()
+    }
+  }, 0)
+  socket[kIdleSocketValidationTimeout].unref?.()
+}
+
 /**
  * @param {import('./client.js')} client
  */
@@ -8105,6 +8308,32 @@ function resumeH1 (client) {
     } else if (socket[kNoRef] && socket.ref) {
       socket.ref()
       socket[kNoRef] = false
+    }
+
+    if (client[kRunning] === 0 && client[kPending] > 0 && socket[kSocketUsed]) {
+      if (socket[kIdleSocketValidation] === 0) {
+        scheduleIdleSocketValidation(client, socket)
+        socket[kParser].readMore()
+        if (socket.destroyed) {
+          return
+        }
+        return
+      }
+
+      if (socket[kIdleSocketValidation] === 1) {
+        socket[kParser].readMore()
+        if (socket.destroyed) {
+          return
+        }
+        return
+      }
+    }
+
+    if (client[kRunning] === 0) {
+      socket[kParser].readMore()
+      if (socket.destroyed) {
+        return
+      }
     }
 
     if (client[kSize] === 0) {
@@ -8167,8 +8396,16 @@ function writeH1 (client, request) {
     }
     body = bodyStream.stream
     contentLength = bodyStream.length
-  } else if (util.isBlobLike(body) && request.contentType == null && body.type) {
-    headers.push('content-type', body.type)
+  } else if (util.isBlobLike(body) && request.contentType == null) {
+    const contentType = body.type
+    if (contentType) {
+      const contentTypeValue = `${contentType}`
+      if (!util.isValidHeaderValue(contentTypeValue)) {
+        util.errorRequest(client, request, new InvalidArgumentError('invalid content-type header'))
+        return false
+      }
+      headers.push('content-type', contentTypeValue)
+    }
   }
 
   if (body && typeof body.read === 'function') {
@@ -8205,6 +8442,7 @@ function writeH1 (client, request) {
   }
 
   const socket = client[kSocket]
+  clearIdleSocketValidation(socket)
 
   /**
    * @param {Error} [err]
@@ -9879,7 +10117,8 @@ class Client extends DispatcherBase {
     useH2c,
     initialWindowSize,
     connectionWindowSize,
-    pingInterval
+    pingInterval,
+    webSocket
   } = {}) {
     if (keepAlive !== undefined) {
       throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -9987,7 +10226,7 @@ class Client extends DispatcherBase {
       throw new InvalidArgumentError('pingInterval must be a positive integer, greater or equal to 0')
     }
 
-    super()
+    super({ webSocket })
 
     if (typeof connect !== 'function') {
       connect = buildConnector({
@@ -10000,9 +10239,13 @@ class Client extends DispatcherBase {
         ...(typeof autoSelectFamily === 'boolean' ? { autoSelectFamily, autoSelectFamilyAttemptTimeout } : undefined),
         ...connect
       })
-    } else if (socketPath != null) {
+    } else {
       const customConnect = connect
-      connect = (opts, callback) => customConnect({ ...opts, socketPath }, callback)
+      connect = (opts, callback) => customConnect({
+        ...opts,
+        ...(socketPath != null ? { socketPath } : null),
+        ...(allowH2 != null ? { allowH2 } : null)
+      }, callback)
     }
 
     this[kUrl] = util.parseOrigin(url)
@@ -10443,6 +10686,7 @@ const { kDestroy, kClose, kClosed, kDestroyed, kDispatch } = __nccwpck_require__
 
 const kOnDestroyed = Symbol('onDestroyed')
 const kOnClosed = Symbol('onClosed')
+const kWebSocketOptions = Symbol('webSocketOptions')
 
 class DispatcherBase extends Dispatcher {
   /** @type {boolean} */
@@ -10456,6 +10700,24 @@ class DispatcherBase extends Dispatcher {
 
   /** @type {Array<Function>|null} */
   [kOnClosed] = null
+
+  /**
+   * @param {import('../../types/dispatcher').DispatcherOptions} [opts]
+   */
+  constructor (opts) {
+    super()
+    this[kWebSocketOptions] = opts?.webSocket ?? {}
+  }
+
+  /**
+   * @returns {import('../../types/dispatcher').WebSocketOptions}
+   */
+  get webSocketOptions () {
+    return {
+      maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
+      maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024 // 128 MB default
+    }
+  }
 
   /** @returns {boolean} */
   get destroyed () {
@@ -10973,7 +11235,7 @@ class H2CClient extends Client {
       )
     }
 
-    const { connect, maxConcurrentStreams, pipelining, ...opts } =
+    const { maxConcurrentStreams, pipelining, ...opts } =
             clientOpts ?? {}
     let defaultMaxConcurrentStreams = 100
     let defaultPipelining = 100
@@ -11302,7 +11564,7 @@ class Pool extends PoolBase {
       })
     }
 
-    super()
+    super(options)
 
     this[kConnections] = connections || null
     this[kUrl] = util.parseOrigin(origin)
@@ -11507,7 +11769,8 @@ class ProxyAgent extends DispatcherBase {
           factory: agentFactory,
           username: opts.username || username,
           password: opts.password || password,
-          proxyTls: opts.proxyTls
+          proxyTls: opts.proxyTls,
+          requestTls: opts.requestTls
         })
       }
 
@@ -11879,13 +12142,12 @@ module.exports = RoundRobinPool
 "use strict";
 
 
-const net = __nccwpck_require__(7030)
 const { URL } = __nccwpck_require__(3136)
 
 let tls // include tls conditionally since it is not always available
 const DispatcherBase = __nccwpck_require__(5917)
 const { InvalidArgumentError } = __nccwpck_require__(2839)
-const { Socks5Client } = __nccwpck_require__(2582)
+const { Socks5Client, STATES } = __nccwpck_require__(2582)
 const { kDispatch, kClose, kDestroy } = __nccwpck_require__(2847)
 const Pool = __nccwpck_require__(6520)
 const buildConnector = __nccwpck_require__(6148)
@@ -11896,8 +12158,10 @@ const debug = debuglog('undici:socks5-proxy')
 const kProxyUrl = Symbol('proxy url')
 const kProxyHeaders = Symbol('proxy headers')
 const kProxyAuth = Symbol('proxy auth')
-const kPool = Symbol('pool')
+const kProxyProtocol = Symbol('proxy protocol')
+const kPools = Symbol('pools')
 const kConnector = Symbol('connector')
+const kRequestTls = Symbol('request tls settings')
 
 // Static flag to ensure warning is only emitted once per process
 let experimentalWarningEmitted = false
@@ -11931,6 +12195,8 @@ class Socks5ProxyAgent extends DispatcherBase {
 
     this[kProxyUrl] = url
     this[kProxyHeaders] = options.headers || {}
+    this[kProxyProtocol] = options.proxyTls ? 'https:' : 'http:'
+    this[kRequestTls] = options.requestTls
 
     // Extract auth from URL or options
     this[kProxyAuth] = {
@@ -11944,8 +12210,8 @@ class Socks5ProxyAgent extends DispatcherBase {
       servername: options.proxyTls?.servername || url.hostname
     })
 
-    // Pool for the actual HTTP connections (with SOCKS5 tunnel connect function)
-    this[kPool] = null
+    // Pools for the actual HTTP connections (with SOCKS5 tunnel connect function), keyed by origin
+    this[kPools] = new Map()
   }
 
   /**
@@ -11959,23 +12225,18 @@ class Socks5ProxyAgent extends DispatcherBase {
 
     // Connect to the SOCKS5 proxy
     const socket = await new Promise((resolve, reject) => {
-      const onConnect = () => {
-        socket.removeListener('error', onError)
-        resolve(socket)
-      }
-
-      const onError = (err) => {
-        socket.removeListener('connect', onConnect)
-        reject(err)
-      }
-
-      const socket = net.connect({
+      this[kConnector]({
+        hostname: proxyHost,
         host: proxyHost,
-        port: proxyPort
+        port: proxyPort,
+        protocol: this[kProxyProtocol]
+      }, (err, socket) => {
+        if (err) {
+          reject(err)
+        } else {
+          resolve(socket)
+        }
       })
-
-      socket.once('connect', onConnect)
-      socket.once('error', onError)
     })
 
     // Create SOCKS5 client
@@ -12009,7 +12270,7 @@ class Socks5ProxyAgent extends DispatcherBase {
       }
 
       // Check if already authenticated (for NO_AUTH method)
-      if (socks5Client.state === 'authenticated') {
+      if (socks5Client.state === STATES.AUTHENTICATED) {
         clearTimeout(timeout)
         resolve()
       } else {
@@ -12050,15 +12311,17 @@ class Socks5ProxyAgent extends DispatcherBase {
   /**
    * Dispatch a request through the SOCKS5 proxy
    */
-  async [kDispatch] (opts, handler) {
+  [kDispatch] (opts, handler) {
     const { origin } = opts
 
     debug('dispatching request to', origin, 'via SOCKS5')
 
     try {
-      // Create Pool with custom connect function if we don't have one yet
-      if (!this[kPool] || this[kPool].destroyed || this[kPool].closed) {
-        this[kPool] = new Pool(origin, {
+      const originKey = String(origin)
+      let pool = this[kPools].get(originKey)
+      // Create a Pool per origin so requests are not routed to the wrong host
+      if (!pool || pool.destroyed || pool.closed) {
+        pool = new Pool(origin, {
           pipelining: opts.pipelining,
           connections: opts.connections,
           connect: async (connectOpts, callback) => {
@@ -12080,9 +12343,9 @@ class Socks5ProxyAgent extends DispatcherBase {
                 }
                 debug('upgrading to TLS')
                 finalSocket = tls.connect({
+                  ...this[kRequestTls],
                   socket,
-                  servername: targetHost,
-                  ...connectOpts.tls || {}
+                  servername: this[kRequestTls]?.servername || targetHost
                 })
 
                 await new Promise((resolve, reject) => {
@@ -12098,14 +12361,19 @@ class Socks5ProxyAgent extends DispatcherBase {
             }
           }
         })
+        this[kPools].set(originKey, pool)
       }
 
-      // Dispatch the request through the pool
-      return this[kPool][kDispatch](opts, handler)
+      // Dispatch the request through the per-origin pool
+      return pool[kDispatch](opts, handler)
     } catch (err) {
       debug('dispatch error:', err)
-      if (typeof handler.onError === 'function') {
+      if (typeof handler.onResponseError === 'function') {
+        handler.onResponseError(null, err)
+        return false
+      } else if (typeof handler.onError === 'function') {
         handler.onError(err)
+        return false
       } else {
         throw err
       }
@@ -12113,15 +12381,21 @@ class Socks5ProxyAgent extends DispatcherBase {
   }
 
   async [kClose] () {
-    if (this[kPool]) {
-      await this[kPool].close()
+    const closePromises = []
+    for (const pool of this[kPools].values()) {
+      closePromises.push(pool.close())
     }
+    this[kPools].clear()
+    await Promise.all(closePromises)
   }
 
   async [kDestroy] (err) {
-    if (this[kPool]) {
-      await this[kPool].destroy(err)
+    const destroyPromises = []
+    for (const pool of this[kPools].values()) {
+      destroyPromises.push(pool.destroy(err))
     }
+    this[kPools].clear()
+    await Promise.all(destroyPromises)
   }
 }
 
@@ -12179,7 +12453,8 @@ module.exports = {
 
 // We include a version number for the Dispatcher API. In case of breaking changes,
 // this version number must be increased to avoid conflicts.
-const globalDispatcher = Symbol.for('undici.globalDispatcher.1')
+const globalDispatcher = Symbol.for('undici.globalDispatcher.2')
+const legacyGlobalDispatcher = Symbol.for('undici.globalDispatcher.1')
 const { InvalidArgumentError } = __nccwpck_require__(2839)
 const Agent = __nccwpck_require__(8273)
 
@@ -12191,7 +12466,15 @@ function setGlobalDispatcher (agent) {
   if (!agent || typeof agent.dispatch !== 'function') {
     throw new InvalidArgumentError('Argument agent must implement Agent')
   }
+
   Object.defineProperty(globalThis, globalDispatcher, {
+    value: agent,
+    writable: true,
+    enumerable: false,
+    configurable: false
+  })
+
+  Object.defineProperty(globalThis, legacyGlobalDispatcher, {
     value: agent,
     writable: true,
     enumerable: false,
@@ -12200,7 +12483,7 @@ function setGlobalDispatcher (agent) {
 }
 
 function getGlobalDispatcher () {
-  return globalThis[globalDispatcher]
+  return globalThis[legacyGlobalDispatcher]
 }
 
 // These are the globals that can be installed by undici.install().
@@ -12238,7 +12521,10 @@ module.exports = {
 const util = __nccwpck_require__(3996)
 const {
   parseCacheControlHeader,
+  hasInvalidCacheControlDirective,
   parseVaryHeader,
+  hasVaryStar,
+  isInvalidOrWildcardVaryHeader,
   isEtagUsable
 } = __nccwpck_require__(4919)
 const { parseHttpDate } = __nccwpck_require__(2001)
@@ -12260,6 +12546,92 @@ const NOT_UNDERSTOOD_STATUS_CODES = [
 ]
 
 const MAX_RESPONSE_AGE = 2147483647000
+
+function trimOWS (value) {
+  return value.replace(/^[\t ]+|[\t ]+$/g, '')
+}
+
+function arrayIncludes (array, value) {
+  for (let i = 0; i < array.length; i++) {
+    if (array[i] === value) {
+      return true
+    }
+  }
+
+  return false
+}
+
+function appendConnectionHeaderTokens (headersToRemove, connectionHeader) {
+  const values = Array.isArray(connectionHeader) ? connectionHeader : [connectionHeader]
+
+  for (let i = 0; i < values.length; i++) {
+    const tokens = values[i].split(',')
+    for (let j = 0; j < tokens.length; j++) {
+      headersToRemove.push(trimOWS(tokens[j]).toLowerCase())
+    }
+  }
+}
+
+function getSameOriginPath (cacheKey, location) {
+  if (typeof location !== 'string') {
+    return undefined
+  }
+
+  let originUrl
+  let requestUrl
+  let locationUrl
+  try {
+    originUrl = new URL(cacheKey.origin)
+    requestUrl = new URL(cacheKey.path, originUrl)
+    locationUrl = new URL(location, requestUrl)
+  } catch {
+    return undefined
+  }
+
+  if (locationUrl.origin !== originUrl.origin) {
+    return undefined
+  }
+
+  return locationUrl.pathname + locationUrl.search
+}
+
+function deleteCachedUri (store, cacheKey, path) {
+  deleteCachedValue(store, {
+    ...cacheKey,
+    path
+  })
+
+  for (let i = 0; i < util.safeHTTPMethods.length; i++) {
+    const method = util.safeHTTPMethods[i]
+    if (method !== cacheKey.method) {
+      deleteCachedValue(store, {
+        ...cacheKey,
+        method,
+        path
+      })
+    }
+  }
+}
+
+function deleteLocationTargets (store, cacheKey, headerValue) {
+  if (headerValue === undefined) {
+    return
+  }
+
+  const values = Array.isArray(headerValue) ? headerValue : [headerValue]
+  for (let i = 0; i < values.length; i++) {
+    const path = getSameOriginPath(cacheKey, values[i])
+    if (path !== undefined) {
+      deleteCachedUri(store, cacheKey, path)
+    }
+  }
+}
+
+function invalidateUnsafeRequest (store, cacheKey, resHeaders) {
+  deleteCachedUri(store, cacheKey, cacheKey.path)
+  deleteLocationTargets(store, cacheKey, resHeaders.location)
+  deleteLocationTargets(store, cacheKey, resHeaders['content-location'])
+}
 
 /**
  * @typedef {import('../../types/dispatcher.d.ts').default.DispatchHandler} DispatchHandler
@@ -12342,28 +12714,28 @@ class CacheHandler {
     const handler = this
 
     if (
-      !util.safeHTTPMethods.includes(this.#cacheKey.method) &&
+      !arrayIncludes(util.safeHTTPMethods, this.#cacheKey.method) &&
       statusCode >= 200 &&
       statusCode <= 399
     ) {
       // Successful response to an unsafe method, delete it from cache
       //  https://www.rfc-editor.org/rfc/rfc9111.html#name-invalidating-stored-response
-      try {
-        this.#store.delete(this.#cacheKey)?.catch?.(noop)
-      } catch {
-        // Fail silently
-      }
+      invalidateUnsafeRequest(this.#store, this.#cacheKey, resHeaders)
       return downstreamOnHeaders()
     }
 
     const cacheControlHeader = resHeaders['cache-control']
-    const heuristicallyCacheable = resHeaders['last-modified'] && HEURISTICALLY_CACHEABLE_STATUS_CODES.includes(statusCode)
+    const heuristicallyCacheable = resHeaders['last-modified'] && arrayIncludes(HEURISTICALLY_CACHEABLE_STATUS_CODES, statusCode)
     if (
       !cacheControlHeader &&
       !resHeaders['expires'] &&
       !heuristicallyCacheable &&
       !this.#cacheByDefault
     ) {
+      if (statusCode === 304 && resHeaders.vary && isInvalidOrWildcardVaryHeader(resHeaders.vary)) {
+        deleteCachedValue(this.#store, this.#cacheKey)
+      }
+
       // Don't have anything to tell us this response is cachable and we're not
       //  caching by default
       return downstreamOnHeaders()
@@ -12371,31 +12743,46 @@ class CacheHandler {
 
     const cacheControlDirectives = cacheControlHeader ? parseCacheControlHeader(cacheControlHeader) : {}
     if (!canCacheResponse(this.#cacheType, statusCode, resHeaders, cacheControlDirectives, this.#cacheKey.headers)) {
+      if (statusCode === 304 && (cacheControlHeader || revalidationResponseDisallowsCachedReuse(this.#cacheType, resHeaders, cacheControlDirectives))) {
+        deleteCachedValue(this.#store, this.#cacheKey)
+      }
+
       return downstreamOnHeaders()
     }
 
     const now = Date.now()
-    const resAge = resHeaders.age ? getAge(resHeaders.age) : undefined
-    if (resAge && resAge >= MAX_RESPONSE_AGE) {
+    const resAge = Object.hasOwn(resHeaders, 'age') ? getAge(resHeaders.age) : undefined
+    if (resAge !== undefined && resAge >= MAX_RESPONSE_AGE) {
       // Response considered stale
+      deleteCachedValueIfNotModified(statusCode, this.#store, this.#cacheKey)
       return downstreamOnHeaders()
     }
 
-    const resDate = typeof resHeaders.date === 'string'
-      ? parseHttpDate(resHeaders.date)
-      : undefined
+    const resDate = Object.hasOwn(resHeaders, 'date') ? getDate(resHeaders.date) : undefined
+    if (resDate === null) {
+      deleteCachedValueIfNotModified(statusCode, this.#store, this.#cacheKey)
+      return downstreamOnHeaders()
+    }
+
+    const apparentAge = resDate ? Math.max(0, now - resDate.getTime()) : 0
+    const currentAge = Math.max(apparentAge, resAge ?? 0)
 
     const staleAt =
       determineStaleAt(this.#cacheType, now, resAge, resHeaders, resDate, cacheControlDirectives) ??
       this.#cacheByDefault
-    if (staleAt === undefined || (resAge && resAge > staleAt)) {
+    if (staleAt === undefined || currentAge >= staleAt) {
+      if (cacheControlHeader || staleAt !== undefined) {
+        deleteCachedValueIfNotModified(statusCode, this.#store, this.#cacheKey)
+      }
+
       return downstreamOnHeaders()
     }
 
-    const baseTime = resDate ? resDate.getTime() : now
+    const baseTime = now - currentAge
     const absoluteStaleAt = staleAt + baseTime
     if (now >= absoluteStaleAt) {
       // Response is already stale
+      deleteCachedValueIfNotModified(statusCode, this.#store, this.#cacheKey)
       return downstreamOnHeaders()
     }
 
@@ -12408,7 +12795,8 @@ class CacheHandler {
       }
     }
 
-    const deleteAt = determineDeleteAt(baseTime, cacheControlDirectives, absoluteStaleAt)
+    const cachedAt = baseTime
+    const deleteAt = determineDeleteAt(baseTime, now, cacheControlDirectives, absoluteStaleAt)
     const strippedHeaders = stripNecessaryHeaders(resHeaders, cacheControlDirectives)
 
     /**
@@ -12420,7 +12808,7 @@ class CacheHandler {
       headers: strippedHeaders,
       vary: varyDirectives,
       cacheControlDirectives,
-      cachedAt: resAge ? now - resAge : now,
+      cachedAt,
       staleAt: absoluteStaleAt,
       deleteAt
     }
@@ -12438,6 +12826,7 @@ class CacheHandler {
         value.statusCode = cachedValue.statusCode
         value.statusMessage = cachedValue.statusMessage
         value.etag = cachedValue.etag
+        value.vary = varyDirectives ?? cachedValue.vary
         value.headers = { ...cachedValue.headers, ...strippedHeaders }
 
         downstreamOnHeaders()
@@ -12569,6 +12958,36 @@ class CacheHandler {
 }
 
 /**
+ * @param {import('../../types/cache-interceptor.d.ts').default.CacheStore} store
+ * @param {import('../../types/cache-interceptor.d.ts').default.CacheKey} cacheKey
+ */
+function deleteCachedValue (store, cacheKey) {
+  try {
+    store.delete(cacheKey)?.catch?.(noop)
+  } catch {
+    // Fail silently
+  }
+}
+
+function deleteCachedValueIfNotModified (statusCode, store, cacheKey) {
+  if (statusCode === 304) {
+    deleteCachedValue(store, cacheKey)
+  }
+}
+
+/**
+ * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
+ * @param {import('../../types/header.d.ts').IncomingHttpHeaders} resHeaders
+ * @param {import('../../types/cache-interceptor.d.ts').default.CacheControlDirectives} cacheControlDirectives
+ * @returns {boolean}
+ */
+function revalidationResponseDisallowsCachedReuse (cacheType, resHeaders, cacheControlDirectives) {
+  return cacheControlDirectives['no-store'] === true ||
+    (cacheType === 'shared' && cacheControlDirectives.private === true) ||
+    (resHeaders.vary ? isInvalidOrWildcardVaryHeader(resHeaders.vary) : false)
+}
+
+/**
  * @see https://www.rfc-editor.org/rfc/rfc9111.html#name-storing-responses-to-authen
  *
  * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
@@ -12579,12 +12998,12 @@ class CacheHandler {
  */
 function canCacheResponse (cacheType, statusCode, resHeaders, cacheControlDirectives, reqHeaders) {
   // Status code must be final and understood.
-  if (statusCode < 200 || NOT_UNDERSTOOD_STATUS_CODES.includes(statusCode)) {
+  if (statusCode < 200 || arrayIncludes(NOT_UNDERSTOOD_STATUS_CODES, statusCode)) {
     return false
   }
   // Responses with neither status codes that are heuristically cacheable, nor "explicit enough" caching
   // directives, are not cacheable. "Explicit enough": see https://www.rfc-editor.org/rfc/rfc9111.html#section-3
-  if (!HEURISTICALLY_CACHEABLE_STATUS_CODES.includes(statusCode) && !resHeaders['expires'] &&
+  if (!arrayIncludes(HEURISTICALLY_CACHEABLE_STATUS_CODES, statusCode) && !resHeaders['expires'] &&
     !cacheControlDirectives.public &&
     cacheControlDirectives['max-age'] === undefined &&
     // RFC 9111: a private response directive, if the cache is not shared
@@ -12603,12 +13022,12 @@ function canCacheResponse (cacheType, statusCode, resHeaders, cacheControlDirect
   }
 
   // https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1-5
-  if (resHeaders.vary?.includes('*')) {
+  if (resHeaders.vary && hasVaryStar(resHeaders.vary)) {
     return false
   }
 
   // https://www.rfc-editor.org/rfc/rfc9111.html#name-storing-responses-to-authen
-  if (reqHeaders?.authorization) {
+  if (reqHeaders != null && Object.hasOwn(reqHeaders, 'authorization')) {
     if (
       !cacheControlDirectives.public &&
       !cacheControlDirectives['s-maxage'] &&
@@ -12623,14 +13042,14 @@ function canCacheResponse (cacheType, statusCode, resHeaders, cacheControlDirect
 
     if (
       Array.isArray(cacheControlDirectives['no-cache']) &&
-      cacheControlDirectives['no-cache'].includes('authorization')
+      arrayIncludes(cacheControlDirectives['no-cache'], 'authorization')
     ) {
       return false
     }
 
     if (
       Array.isArray(cacheControlDirectives['private']) &&
-      cacheControlDirectives['private'].includes('authorization')
+      arrayIncludes(cacheControlDirectives['private'], 'authorization')
     ) {
       return false
     }
@@ -12640,13 +13059,50 @@ function canCacheResponse (cacheType, statusCode, resHeaders, cacheControlDirect
 }
 
 /**
+ * @param {string | string[]} dateHeader
+ * @returns {Date | null | undefined}
+ */
+function getDate (dateHeader) {
+  let dateValue = dateHeader
+  if (Array.isArray(dateValue)) {
+    if (dateValue.length !== 1) {
+      return null
+    }
+
+    dateValue = dateValue[0]
+  }
+
+  if (typeof dateValue !== 'string') {
+    return null
+  }
+
+  return parseHttpDate(dateValue)
+}
+
+/**
  * @param {string | string[]} ageHeader
  * @returns {number | undefined}
  */
 function getAge (ageHeader) {
-  const age = parseInt(Array.isArray(ageHeader) ? ageHeader[0] : ageHeader)
+  let ageValue = ageHeader
+  if (Array.isArray(ageValue)) {
+    if (ageValue.length !== 1) {
+      return MAX_RESPONSE_AGE
+    }
 
-  return isNaN(age) ? undefined : age * 1000
+    ageValue = ageValue[0]
+  }
+
+  if (typeof ageValue !== 'string' || !/^[\t ]*[0-9]+[\t ]*$/.test(ageValue)) {
+    return MAX_RESPONSE_AGE
+  }
+
+  const age = BigInt(ageValue.replace(/^[\t ]+|[\t ]+$/g, ''))
+  if (age >= BigInt(MAX_RESPONSE_AGE / 1000)) {
+    return MAX_RESPONSE_AGE
+  }
+
+  return Number(age) * 1000
 }
 
 /**
@@ -12664,43 +13120,60 @@ function determineStaleAt (cacheType, now, age, resHeaders, responseDate, cacheC
     // Prioritize s-maxage since we're a shared cache
     //  s-maxage > max-age > Expire
     //  https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.10-3
+    if (hasInvalidCacheControlDirective(cacheControlDirectives, 's-maxage')) {
+      return 0
+    }
+
     const sMaxAge = cacheControlDirectives['s-maxage']
     if (sMaxAge !== undefined) {
-      return sMaxAge > 0 ? sMaxAge * 1000 : undefined
+      return sMaxAge * 1000
     }
+  }
+
+  if (hasInvalidCacheControlDirective(cacheControlDirectives, 'max-age')) {
+    return 0
   }
 
   const maxAge = cacheControlDirectives['max-age']
   if (maxAge !== undefined) {
-    return maxAge > 0 ? maxAge * 1000 : undefined
+    return maxAge * 1000
   }
 
-  if (typeof resHeaders.expires === 'string') {
+  if (Object.hasOwn(resHeaders, 'expires')) {
     // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.3
-    const expiresDate = parseHttpDate(resHeaders.expires)
-    if (expiresDate) {
-      if (now >= expiresDate.getTime()) {
-        return undefined
-      }
-
-      if (responseDate) {
-        if (responseDate >= expiresDate) {
-          return undefined
-        }
-
-        if (age !== undefined && age > (expiresDate - responseDate)) {
-          return undefined
-        }
-      }
-
-      return expiresDate.getTime() - now
+    if (typeof resHeaders.expires !== 'string') {
+      return 0
     }
+
+    const expiresDate = parseHttpDate(resHeaders.expires)
+    if (!expiresDate) {
+      return 0
+    }
+
+    if (now >= expiresDate.getTime()) {
+      return 0
+    }
+
+    if (responseDate) {
+      if (responseDate >= expiresDate) {
+        return 0
+      }
+
+      const freshnessLifetime = expiresDate.getTime() - responseDate.getTime()
+      if (age !== undefined && age >= freshnessLifetime) {
+        return 0
+      }
+
+      return freshnessLifetime
+    }
+
+    return expiresDate.getTime() - now
   }
 
   if (typeof resHeaders['last-modified'] === 'string') {
     // https://www.rfc-editor.org/rfc/rfc9111.html#name-calculating-heuristic-fresh
-    const lastModified = new Date(resHeaders['last-modified'])
-    if (isValidDate(lastModified)) {
+    const lastModified = parseHttpDate(resHeaders['last-modified'])
+    if (lastModified) {
       if (lastModified.getTime() >= now) {
         return undefined
       }
@@ -12713,18 +13186,19 @@ function determineStaleAt (cacheType, now, age, resHeaders, responseDate, cacheC
 
   if (cacheControlDirectives.immutable) {
     // https://www.rfc-editor.org/rfc/rfc8246.html#section-2.2
-    return 31536000
+    return 31536000000
   }
 
   return undefined
 }
 
 /**
- * @param {number} now
+ * @param {number} baseTime
+ * @param {number} cachedAt
  * @param {import('../../types/cache-interceptor.d.ts').default.CacheControlDirectives} cacheControlDirectives
  * @param {number} staleAt
  */
-function determineDeleteAt (now, cacheControlDirectives, staleAt) {
+function determineDeleteAt (baseTime, cachedAt, cacheControlDirectives, staleAt) {
   let staleWhileRevalidate = -Infinity
   let staleIfError = -Infinity
   let immutable = -Infinity
@@ -12738,15 +13212,21 @@ function determineDeleteAt (now, cacheControlDirectives, staleAt) {
   }
 
   if (cacheControlDirectives.immutable && staleWhileRevalidate === -Infinity && staleIfError === -Infinity) {
-    immutable = now + 31536000000
+    immutable = cachedAt + 31536000000
   }
 
   // When no stale directives or immutable flag, add a revalidation buffer
   // equal to the freshness lifetime so the entry survives past staleAt long
   // enough to be revalidated instead of silently disappearing.
+  //
+  // Response Date headers only have second precision, so baseTime can trail the
+  // actual cache insertion time by up to ~1s. Pad the buffer by that bounded
+  // skew so short-lived entries do not disappear exactly when they should be
+  // revalidated.
   if (staleWhileRevalidate === -Infinity && staleIfError === -Infinity && immutable === -Infinity) {
-    const freshnessLifetime = staleAt - now
-    return staleAt + freshnessLifetime
+    const freshnessLifetime = staleAt - baseTime
+    const datePrecisionPadding = Math.min(Math.max(cachedAt - baseTime, 0), 1000)
+    return staleAt + freshnessLifetime + datePrecisionPadding
   }
 
   return Math.max(staleAt, staleWhileRevalidate, staleIfError, immutable)
@@ -12773,14 +13253,7 @@ function stripNecessaryHeaders (resHeaders, cacheControlDirectives) {
   ]
 
   if (resHeaders['connection']) {
-    if (Array.isArray(resHeaders['connection'])) {
-      // connection: a
-      // connection: b
-      headersToRemove.push(...resHeaders['connection'].map(header => header.trim()))
-    } else {
-      // connection: a, b
-      headersToRemove.push(...resHeaders['connection'].split(',').map(header => header.trim()))
-    }
+    appendConnectionHeaderTokens(headersToRemove, resHeaders['connection'])
   }
 
   if (Array.isArray(cacheControlDirectives['no-cache'])) {
@@ -12793,21 +13266,13 @@ function stripNecessaryHeaders (resHeaders, cacheControlDirectives) {
 
   let strippedHeaders
   for (const headerName of headersToRemove) {
-    if (resHeaders[headerName]) {
+    if (Object.hasOwn(resHeaders, headerName)) {
       strippedHeaders ??= { ...resHeaders }
       delete strippedHeaders[headerName]
     }
   }
 
   return strippedHeaders ?? resHeaders
-}
-
-/**
- * @param {Date} date
- * @returns {boolean}
- */
-function isValidDate (date) {
-  return date instanceof Date && Number.isFinite(date.valueOf())
 }
 
 module.exports = CacheHandler
@@ -12840,7 +13305,7 @@ class CacheRevalidationHandler {
   #successful = false
 
   /**
-   * @type {((boolean, any) => void) | null}
+   * @type {((success: boolean, context?: any, statusCode?: number, headers?: import('../../types/header.d.ts').IncomingHttpHeaders) => void) | null}
    */
   #callback
 
@@ -12857,7 +13322,7 @@ class CacheRevalidationHandler {
   #allowErrorStatusCodes
 
   /**
-   * @param {(boolean) => void} callback Function to call if the cached value is valid
+   * @param {(success: boolean, context?: any, statusCode?: number, headers?: import('../../types/header.d.ts').IncomingHttpHeaders) => void} callback Function to call if the cached value is valid
    * @param {import('../../types/dispatcher.d.ts').default.DispatchHandlers} handler
    * @param {boolean} allowErrorStatusCodes
    */
@@ -12892,7 +13357,7 @@ class CacheRevalidationHandler {
     // https://datatracker.ietf.org/doc/html/rfc5861#section-4
     this.#successful = statusCode === 304 ||
       (this.#allowErrorStatusCodes && statusCode >= 500 && statusCode <= 504)
-    this.#callback(this.#successful, this.#context)
+    this.#callback(this.#successful, this.#context, statusCode, headers)
     this.#callback = null
 
     if (this.#successful) {
@@ -13757,6 +14222,26 @@ function calculateRetryAfterHeader (retryAfter) {
   return isNaN(retryTime) ? 0 : retryTime - Date.now()
 }
 
+function validatePartialResponseContentLength (headers, range, statusCode, retryCount) {
+  const contentLength = headers['content-length']
+  if (contentLength == null) {
+    return
+  }
+
+  if (!Number.isFinite(range.start) || !Number.isFinite(range.end)) {
+    return
+  }
+
+  const length = Number(contentLength)
+  const expectedLength = range.end - range.start + 1
+  if (!Number.isFinite(length) || length !== expectedLength) {
+    throw new RequestRetryError('Content-Length mismatch', statusCode, {
+      headers,
+      data: { count: retryCount }
+    })
+  }
+}
+
 class RetryHandler {
   constructor (opts, { dispatch, handler }) {
     const { retryOptions, ...dispatchOpts } = opts
@@ -13971,6 +14456,8 @@ class RetryHandler {
         })
       }
 
+      validatePartialResponseContentLength(headers, contentRange, statusCode, this.retryCount)
+
       const { start, size, end = size ? size - 1 : null } = contentRange
 
       assert(this.start === start, 'content-range mismatch')
@@ -13994,6 +14481,8 @@ class RetryHandler {
           )
           return
         }
+
+        validatePartialResponseContentLength(headers, range, statusCode, this.retryCount)
 
         const { start, size, end = size ? size - 1 : null } = range
         assert(
@@ -14157,6 +14646,9 @@ class UnwrapController {
 
   [kResume] = null
 
+  rawHeaders = null
+  rawTrailers = null
+
   constructor (abort) {
     this.#abort = abort
   }
@@ -14216,11 +14708,13 @@ module.exports = class UnwrapHandler {
   }
 
   onUpgrade (statusCode, rawHeaders, socket) {
+    this.#controller.rawHeaders = rawHeaders
     this.#handler.onRequestUpgrade?.(this.#controller, statusCode, parseHeaders(rawHeaders), socket)
   }
 
   onHeaders (statusCode, rawHeaders, resume, statusMessage) {
     this.#controller[kResume] = resume
+    this.#controller.rawHeaders = rawHeaders
     this.#handler.onResponseStart?.(this.#controller, statusCode, parseHeaders(rawHeaders), statusMessage)
     return !this.#controller.paused
   }
@@ -14231,6 +14725,7 @@ module.exports = class UnwrapHandler {
   }
 
   onComplete (rawTrailers) {
+    this.#controller.rawTrailers = rawTrailers
     this.#handler.onResponseEnd?.(this.#controller, parseHeaders(rawTrailers))
   }
 
@@ -14371,8 +14866,9 @@ const util = __nccwpck_require__(3996)
 const CacheHandler = __nccwpck_require__(588)
 const MemoryCacheStore = __nccwpck_require__(5565)
 const CacheRevalidationHandler = __nccwpck_require__(6329)
-const { assertCacheStore, assertCacheMethods, makeCacheKey, normalizeHeaders, parseCacheControlHeader } = __nccwpck_require__(4919)
+const { assertCacheStore, assertCacheMethods, makeCacheKey, normalizeHeaders, parseCacheControlHeader, isInvalidOrWildcardVaryHeader } = __nccwpck_require__(4919)
 const { AbortError } = __nccwpck_require__(2839)
+const { parseHttpDate } = __nccwpck_require__(2001)
 
 /**
  * @param {(string | RegExp)[] | undefined} origins
@@ -14392,6 +14888,44 @@ function assertCacheOrigins (origins, name) {
 }
 
 const nop = () => {}
+
+function trimOWS (value) {
+  return value.replace(/^[\t ]+|[\t ]+$/g, '')
+}
+
+function arrayIncludes (array, value) {
+  for (let i = 0; i < array.length; i++) {
+    if (array[i] === value) {
+      return true
+    }
+  }
+
+  return false
+}
+
+function hasPragmaNoCache (headers) {
+  const pragma = headers?.pragma
+  if (!pragma) {
+    return false
+  }
+
+  const values = Array.isArray(pragma) ? pragma : [pragma]
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]
+    if (typeof value !== 'string') {
+      continue
+    }
+
+    const directives = value.split(',')
+    for (let j = 0; j < directives.length; j++) {
+      if (trimOWS(directives[j]).toLowerCase() === 'no-cache') {
+        return true
+      }
+    }
+  }
+
+  return false
+}
 
 /**
  * @typedef {(options: import('../../types/dispatcher.d.ts').default.DispatchOptions, handler: import('../../types/dispatcher.d.ts').default.DispatchHandler) => void} DispatchFn
@@ -14424,14 +14958,90 @@ function needsRevalidation (result, cacheControlDirectives, { headers = {} }) {
 
 /**
  * @param {import('../../types/cache-interceptor.d.ts').default.GetResult} result
- * @param {import('../../types/cache-interceptor.d.ts').default.CacheControlDirectives | undefined} cacheControlDirectives
+ * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
  * @returns {boolean}
  */
-function isStale (result, cacheControlDirectives) {
+function staleResponseRequiresRevalidation (result, cacheType) {
+  return result.cacheControlDirectives?.['must-revalidate'] === true ||
+    (cacheType === 'shared' && (
+      result.cacheControlDirectives?.['proxy-revalidate'] === true ||
+      // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.10
+      // s-maxage implies proxy-revalidate for shared caches.
+      result.cacheControlDirectives?.['s-maxage'] !== undefined
+    ))
+}
+
+/**
+ * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
+ * @param {import('../../types/header.d.ts').IncomingHttpHeaders} headers
+ * @returns {boolean}
+ */
+function revalidationResponseDisallowsCachedReuse (cacheType, headers) {
+  if (headers.vary && isInvalidOrWildcardVaryHeader(headers.vary)) {
+    return true
+  }
+
+  const cacheControl = headers['cache-control']
+  if (!cacheControl) {
+    return false
+  }
+
+  const cacheControlDirectives = parseCacheControlHeader(cacheControl)
+  return cacheControlDirectives['no-store'] === true ||
+    (cacheType === 'shared' && cacheControlDirectives.private === true)
+}
+
+function revalidationResponseUpdatesCacheControl (headers) {
+  return headers['cache-control'] !== undefined
+}
+
+function deleteCachedValue (store, cacheKey) {
+  try {
+    store.delete(cacheKey)?.catch?.(nop)
+  } catch {
+    // Fail silently
+  }
+}
+
+function getUsableLastModified (headers) {
+  const lastModified = headers?.['last-modified']
+  if (typeof lastModified === 'string' && parseHttpDate(lastModified)) {
+    return lastModified
+  }
+}
+
+function makeRevalidationHeaders (opts, result) {
+  const headers = {
+    ...opts.headers,
+    'if-modified-since': getUsableLastModified(result.headers) ?? new Date(result.cachedAt).toUTCString()
+  }
+
+  if (result.etag) {
+    headers['if-none-match'] = result.etag
+  }
+
+  if (result.vary) {
+    for (const key in result.vary) {
+      if (result.vary[key] != null) {
+        headers[key] = result.vary[key]
+      }
+    }
+  }
+
+  return headers
+}
+
+/**
+ * @param {import('../../types/cache-interceptor.d.ts').default.GetResult} result
+ * @param {import('../../types/cache-interceptor.d.ts').default.CacheControlDirectives | undefined} cacheControlDirectives
+ * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
+ * @returns {boolean}
+ */
+function isStale (result, cacheControlDirectives, cacheType) {
   const now = Date.now()
   if (now > result.staleAt) {
     // Response is stale
-    if (cacheControlDirectives?.['max-stale']) {
+    if (!staleResponseRequiresRevalidation(result, cacheType) && cacheControlDirectives?.['max-stale']) {
       // There's a threshold where we can serve stale responses, let's see if
       //  we're in it
       // https://www.rfc-editor.org/rfc/rfc9111.html#name-max-stale
@@ -14458,11 +15068,12 @@ function isStale (result, cacheControlDirectives) {
 /**
  * Check if we're within the stale-while-revalidate window for a stale response
  * @param {import('../../types/cache-interceptor.d.ts').default.GetResult} result
+ * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
  * @returns {boolean}
  */
-function withinStaleWhileRevalidateWindow (result) {
+function withinStaleWhileRevalidateWindow (result, cacheType) {
   const staleWhileRevalidate = result.cacheControlDirectives?.['stale-while-revalidate']
-  if (!staleWhileRevalidate) {
+  if (!staleWhileRevalidate || staleResponseRequiresRevalidation(result, cacheType)) {
     return false
   }
 
@@ -14632,14 +15243,10 @@ function handleResult (
   }
 
   const age = Math.round((now - result.cachedAt) / 1000)
-  if (reqCacheControl?.['max-age'] && age >= reqCacheControl['max-age']) {
-    // Response is considered expired for this specific request
-    //  https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.1.1
-    return dispatch(opts, handler)
-  }
+  const requestMaxAgeExpired = reqCacheControl?.['max-age'] !== undefined && age >= reqCacheControl['max-age']
 
-  const stale = isStale(result, reqCacheControl)
-  const revalidate = needsRevalidation(result, reqCacheControl, opts)
+  const stale = requestMaxAgeExpired || isStale(result, reqCacheControl, globalOpts.type)
+  const revalidate = requestMaxAgeExpired || needsRevalidation(result, reqCacheControl, opts)
 
   // Check if the response is stale
   if (stale || revalidate) {
@@ -14651,28 +15258,13 @@ function handleResult (
 
     // RFC 5861: If we're within stale-while-revalidate window, serve stale immediately
     // and revalidate in background, unless immediate revalidation is necessary
-    if (!revalidate && withinStaleWhileRevalidateWindow(result)) {
+    if (!revalidate && withinStaleWhileRevalidateWindow(result, globalOpts.type)) {
       // Serve stale response immediately
       sendCachedValue(handler, opts, result, age, null, true)
 
       // Start background revalidation (fire-and-forget)
       queueMicrotask(() => {
-        const headers = {
-          ...opts.headers,
-          'if-modified-since': new Date(result.cachedAt).toUTCString()
-        }
-
-        if (result.etag) {
-          headers['if-none-match'] = result.etag
-        }
-
-        if (result.vary) {
-          for (const key in result.vary) {
-            if (result.vary[key] != null) {
-              headers[key] = result.vary[key]
-            }
-          }
-        }
+        const headers = makeRevalidationHeaders(opts, result)
 
         // Background revalidation - update cache if we get new data
         dispatch(
@@ -14696,27 +15288,14 @@ function handleResult (
     }
 
     let withinStaleIfErrorThreshold = false
-    const staleIfErrorExpiry = result.cacheControlDirectives['stale-if-error'] ?? reqCacheControl?.['stale-if-error']
-    if (staleIfErrorExpiry) {
-      withinStaleIfErrorThreshold = now < (result.staleAt + (staleIfErrorExpiry * 1000))
-    }
-
-    const headers = {
-      ...opts.headers,
-      'if-modified-since': new Date(result.cachedAt).toUTCString()
-    }
-
-    if (result.etag) {
-      headers['if-none-match'] = result.etag
-    }
-
-    if (result.vary) {
-      for (const key in result.vary) {
-        if (result.vary[key] != null) {
-          headers[key] = result.vary[key]
-        }
+    if (!staleResponseRequiresRevalidation(result, globalOpts.type)) {
+      const staleIfErrorExpiry = result.cacheControlDirectives['stale-if-error'] ?? reqCacheControl?.['stale-if-error']
+      if (staleIfErrorExpiry) {
+        withinStaleIfErrorThreshold = now < (result.staleAt + (staleIfErrorExpiry * 1000))
       }
     }
+
+    const headers = makeRevalidationHeaders(opts, result)
 
     // We need to revalidate the response
     return dispatch(
@@ -14725,8 +15304,23 @@ function handleResult (
         headers
       },
       new CacheRevalidationHandler(
-        (success, context) => {
+        (success, context, statusCode, headers) => {
           if (success) {
+            if (statusCode === 304) {
+              if (revalidationResponseDisallowsCachedReuse(globalOpts.type, headers)) {
+                if (util.isStream(result.body)) {
+                  result.body.on('error', nop).destroy()
+                }
+
+                deleteCachedValue(globalOpts.store, cacheKey)
+                return dispatch(opts, new CacheHandler(globalOpts, cacheKey, handler))
+              }
+
+              if (revalidationResponseUpdatesCacheControl(headers)) {
+                deleteCachedValue(globalOpts.store, cacheKey)
+              }
+            }
+
             // TODO: successful revalidation should be considered fresh (not give stale warning).
             sendCachedValue(handler, opts, result, age, context, stale)
           } else if (util.isStream(result.body)) {
@@ -14783,11 +15377,17 @@ module.exports = (opts = {}) => {
     type
   }
 
-  const safeMethodsToNotCache = util.safeHTTPMethods.filter(method => methods.includes(method) === false)
+  const safeMethodsToNotCache = []
+  for (let i = 0; i < util.safeHTTPMethods.length; i++) {
+    const method = util.safeHTTPMethods[i]
+    if (!arrayIncludes(methods, method)) {
+      safeMethodsToNotCache.push(method)
+    }
+  }
 
   return dispatch => {
     return (opts, handler) => {
-      if (!opts.origin || safeMethodsToNotCache.includes(opts.method)) {
+      if (!opts.origin || arrayIncludes(safeMethodsToNotCache, opts.method)) {
         // Not a method we want to cache or we don't have the origin, skip
         return dispatch(opts, handler)
       }
@@ -14822,7 +15422,9 @@ module.exports = (opts = {}) => {
 
       const reqCacheControl = opts.headers?.['cache-control']
         ? parseCacheControlHeader(opts.headers['cache-control'])
-        : undefined
+        : hasPragmaNoCache(opts.headers)
+          ? { 'no-cache': true }
+          : undefined
 
       if (reqCacheControl?.['no-store']) {
         return dispatch(opts, handler)
@@ -16968,14 +17570,14 @@ module.exports = MockAgent
 const { kMockCallHistoryAddLog } = __nccwpck_require__(4865)
 const { InvalidArgumentError } = __nccwpck_require__(2839)
 
-function handleFilterCallsWithOptions (criteria, options, handler, store) {
+function handleFilterCallsWithOptions (criteria, options, handler, store, allLogs) {
   switch (options.operator) {
     case 'OR':
-      store.push(...handler(criteria))
+      store.push(...handler(criteria, allLogs))
 
       return store
     case 'AND':
-      return handler.call({ logs: store }, criteria)
+      return handler(criteria, store)
     default:
       // guard -- should never happens because buildAndValidateFilterCallsOptions is called before
       throw new InvalidArgumentError('options.operator must to be a case insensitive string equal to \'OR\' or \'AND\'')
@@ -17000,14 +17602,14 @@ function buildAndValidateFilterCallsOptions (options = {}) {
 }
 
 function makeFilterCalls (parameterName) {
-  return (parameterValue) => {
+  return (parameterValue, logs) => {
     if (typeof parameterValue === 'string' || parameterValue == null) {
-      return this.logs.filter((log) => {
+      return logs.filter((log) => {
         return log[parameterName] === parameterValue
       })
     }
     if (parameterValue instanceof RegExp) {
-      return this.logs.filter((log) => {
+      return logs.filter((log) => {
         return parameterValue.test(log[parameterName])
       })
     }
@@ -17140,30 +17742,30 @@ class MockCallHistory {
 
       const finalOptions = { operator: 'OR', ...buildAndValidateFilterCallsOptions(options) }
 
-      let maybeDuplicatedLogsFiltered = []
+      let maybeDuplicatedLogsFiltered = finalOptions.operator === 'AND' ? this.logs : []
       if ('protocol' in criteria) {
-        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.protocol, finalOptions, this.filterCallsByProtocol, maybeDuplicatedLogsFiltered)
+        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.protocol, finalOptions, this.filterCallsByProtocol, maybeDuplicatedLogsFiltered, this.logs)
       }
       if ('host' in criteria) {
-        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.host, finalOptions, this.filterCallsByHost, maybeDuplicatedLogsFiltered)
+        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.host, finalOptions, this.filterCallsByHost, maybeDuplicatedLogsFiltered, this.logs)
       }
       if ('port' in criteria) {
-        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.port, finalOptions, this.filterCallsByPort, maybeDuplicatedLogsFiltered)
+        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.port, finalOptions, this.filterCallsByPort, maybeDuplicatedLogsFiltered, this.logs)
       }
       if ('origin' in criteria) {
-        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.origin, finalOptions, this.filterCallsByOrigin, maybeDuplicatedLogsFiltered)
+        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.origin, finalOptions, this.filterCallsByOrigin, maybeDuplicatedLogsFiltered, this.logs)
       }
       if ('path' in criteria) {
-        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.path, finalOptions, this.filterCallsByPath, maybeDuplicatedLogsFiltered)
+        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.path, finalOptions, this.filterCallsByPath, maybeDuplicatedLogsFiltered, this.logs)
       }
       if ('hash' in criteria) {
-        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.hash, finalOptions, this.filterCallsByHash, maybeDuplicatedLogsFiltered)
+        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.hash, finalOptions, this.filterCallsByHash, maybeDuplicatedLogsFiltered, this.logs)
       }
       if ('fullUrl' in criteria) {
-        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.fullUrl, finalOptions, this.filterCallsByFullUrl, maybeDuplicatedLogsFiltered)
+        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.fullUrl, finalOptions, this.filterCallsByFullUrl, maybeDuplicatedLogsFiltered, this.logs)
       }
       if ('method' in criteria) {
-        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.method, finalOptions, this.filterCallsByMethod, maybeDuplicatedLogsFiltered)
+        maybeDuplicatedLogsFiltered = handleFilterCallsWithOptions(criteria.method, finalOptions, this.filterCallsByMethod, maybeDuplicatedLogsFiltered, this.logs)
       }
 
       const uniqLogsFiltered = [...new Set(maybeDuplicatedLogsFiltered)]
@@ -19338,10 +19940,146 @@ module.exports = {
 const {
   safeHTTPMethods,
   pathHasQueryOrFragment,
-  hasSafeIterator
+  hasSafeIterator,
+  isValidHTTPToken
 } = __nccwpck_require__(3996)
 
 const { serializePathWithQuery } = __nccwpck_require__(3996)
+
+const MAX_DELTA_SECONDS = 2147483647
+const RESTRICTIVE_DIRECTIVE_NAMES = ['no-store', 'private', 'no-cache']
+const kInvalidCacheControlDirectives = Symbol('invalid cache-control directives')
+
+function trimOWS (value) {
+  return value.replace(/^[\t ]+|[\t ]+$/g, '')
+}
+
+function arrayIncludes (array, value) {
+  for (let i = 0; i < array.length; i++) {
+    if (array[i] === value) {
+      return true
+    }
+  }
+
+  return false
+}
+
+function trimOWSStart (value) {
+  return value.replace(/^[\t ]+/, '')
+}
+
+function trimOWSEnd (value) {
+  return value.replace(/[\t ]+$/, '')
+}
+
+function findUnescapedQuote (value, start) {
+  let escaped = false
+  for (let i = start; i < value.length; i++) {
+    if (escaped) {
+      escaped = false
+    } else if (value[i] === '\\') {
+      escaped = true
+    } else if (value[i] === '"') {
+      return i
+    }
+  }
+
+  return -1
+}
+
+function splitCacheControlHeaderValue (value) {
+  const directives = []
+  let start = 0
+  let quoteStart = -1
+  let inQuote = false
+  let escaped = false
+
+  for (let i = 0; i < value.length; i++) {
+    if (inQuote) {
+      if (escaped) {
+        escaped = false
+      } else if (value[i] === '\\') {
+        escaped = true
+      } else if (value[i] === '"') {
+        inQuote = false
+        quoteStart = -1
+      }
+    } else if (value[i] === '"') {
+      inQuote = true
+      quoteStart = i
+    } else if (value[i] === ',') {
+      directives.push({ value: value.substring(start, i), fromMalformedQuote: false })
+      start = i + 1
+    }
+  }
+
+  if (!inQuote) {
+    directives.push({ value: value.substring(start), fromMalformedQuote: false })
+    return directives
+  }
+
+  const tail = value.substring(start)
+  const quoteOffset = quoteStart - start
+  let tailStart = 0
+  for (let i = 0; i < tail.length; i++) {
+    if (tail[i] === ',') {
+      directives.push({
+        value: tail.substring(tailStart, i),
+        fromMalformedQuote: tailStart > quoteOffset
+      })
+      tailStart = i + 1
+    }
+  }
+
+  directives.push({
+    value: tail.substring(tailStart),
+    fromMalformedQuote: tailStart > quoteOffset
+  })
+  return directives
+}
+
+function markInvalidCacheControlDirective (directives, key) {
+  let invalidDirectives = directives[kInvalidCacheControlDirectives]
+
+  if (invalidDirectives === undefined) {
+    invalidDirectives = new Set()
+    Object.defineProperty(directives, kInvalidCacheControlDirectives, {
+      value: invalidDirectives
+    })
+  }
+
+  invalidDirectives.add(key)
+}
+
+function hasInvalidCacheControlDirective (directives, key) {
+  return directives[kInvalidCacheControlDirectives]?.has(key) === true
+}
+
+function getMalformedRestrictiveDirectiveName (key) {
+  for (const directiveName of RESTRICTIVE_DIRECTIVE_NAMES) {
+    if (
+      key.startsWith(directiveName) &&
+      key.length > directiveName.length &&
+      !isValidHTTPToken(key[directiveName.length])
+    ) {
+      return directiveName
+    }
+  }
+
+  let tokenOnlyKey = ''
+  let hasInvalidTokenChar = false
+  for (let i = 0; i < key.length; i++) {
+    if (isValidHTTPToken(key[i])) {
+      tokenOnlyKey += key[i]
+    } else {
+      hasInvalidTokenChar = true
+    }
+  }
+
+  if (hasInvalidTokenChar && arrayIncludes(RESTRICTIVE_DIRECTIVE_NAMES, tokenOnlyKey)) {
+    return tokenOnlyKey
+  }
+}
 
 /**
  * @param {import('../../types/dispatcher.d.ts').default.DispatchOptions} opts
@@ -19353,7 +20091,7 @@ function makeCacheKey (opts) {
 
   let fullPath = opts.path || '/'
 
-  if (opts.query && !pathHasQueryOrFragment(opts.path)) {
+  if (opts.query && !pathHasQueryOrFragment(fullPath)) {
     fullPath = serializePathWithQuery(fullPath, opts.query)
   }
 
@@ -19362,6 +20100,20 @@ function makeCacheKey (opts) {
     method: opts.method,
     path: fullPath,
     headers: opts.headers
+  }
+}
+
+function appendHeader (headers, key, val) {
+  const headerName = key.toLowerCase()
+  const current = headers[headerName]
+  const values = Array.isArray(val) ? val : [val]
+
+  if (current === undefined) {
+    headers[headerName] = Array.isArray(val) ? val.slice() : val
+  } else if (Array.isArray(current)) {
+    current.push(...values)
+  } else {
+    headers[headerName] = [current, ...values]
   }
 }
 
@@ -19385,11 +20137,11 @@ function normalizeHeaders (opts) {
         if (typeof key !== 'string' || typeof val !== 'string') {
           throw new Error('opts.headers is not a valid header map')
         }
-        headers[key.toLowerCase()] = val
+        appendHeader(headers, key, val)
       }
     } else {
       for (const key of Object.keys(opts.headers)) {
-        headers[key.toLowerCase()] = opts.headers[key]
+        appendHeader(headers, key, opts.headers[key])
       }
     }
   } else {
@@ -19461,29 +20213,37 @@ function parseCacheControlHeader (header) {
    * @type {import('../../types/cache-interceptor.d.ts').default.CacheControlDirectives}
    */
   const output = {}
+  const invalidNumericDirectives = new Set()
+  const invalidNoArgumentDirectives = new Set()
 
-  let directives
-  if (Array.isArray(header)) {
-    directives = []
-
-    for (const directive of header) {
-      directives.push(...directive.split(','))
-    }
-  } else {
-    directives = header.split(',')
-  }
+  const directives = splitCacheControlHeaderValue(Array.isArray(header) ? header.join(',') : header)
 
   for (let i = 0; i < directives.length; i++) {
-    const directive = directives[i].toLowerCase()
+    const directiveRecord = directives[i]
+    const directive = directiveRecord.value.toLowerCase()
+    const fromMalformedQuote = directiveRecord.fromMalformedQuote
     const keyValueDelimiter = directive.indexOf('=')
 
     let key
     let value
+    let keyHasTrailingWhitespace = false
+    let valueHasLeadingWhitespace = false
     if (keyValueDelimiter !== -1) {
-      key = directive.substring(0, keyValueDelimiter).trimStart()
-      value = directive.substring(keyValueDelimiter + 1)
+      const rawKey = directive.substring(0, keyValueDelimiter)
+      const rawValue = directive.substring(keyValueDelimiter + 1)
+
+      keyHasTrailingWhitespace = trimOWSEnd(rawKey) !== rawKey
+      valueHasLeadingWhitespace = trimOWSStart(rawValue) !== rawValue
+      key = trimOWS(rawKey)
+      value = trimOWSStart(rawValue)
     } else {
-      key = directive.trim()
+      key = trimOWS(directive)
+    }
+
+    const malformedRestrictiveDirectiveName = getMalformedRestrictiveDirectiveName(key)
+    if (malformedRestrictiveDirectiveName !== undefined) {
+      output[malformedRestrictiveDirectiveName] = true
+      continue
     }
 
     switch (key) {
@@ -19493,7 +20253,14 @@ function parseCacheControlHeader (header) {
       case 's-maxage':
       case 'stale-while-revalidate':
       case 'stale-if-error': {
-        if (value === undefined || value[0] === ' ') {
+        if (fromMalformedQuote || invalidNumericDirectives.has(key)) {
+          continue
+        }
+
+        if (value === undefined || keyHasTrailingWhitespace || valueHasLeadingWhitespace) {
+          delete output[key]
+          invalidNumericDirectives.add(key)
+          markInvalidCacheControlDirective(output, key)
           continue
         }
 
@@ -19505,22 +20272,37 @@ function parseCacheControlHeader (header) {
           value = value.substring(1, value.length - 1)
         }
 
-        const parsedValue = parseInt(value, 10)
-        // eslint-disable-next-line no-self-compare
-        if (parsedValue !== parsedValue) {
+        if (!/^[0-9]+$/.test(value)) {
+          delete output[key]
+          invalidNumericDirectives.add(key)
+          markInvalidCacheControlDirective(output, key)
           continue
         }
 
-        if (key === 'max-age' && key in output && output[key] >= parsedValue) {
-          continue
-        }
+        const parsedValue = Math.min(parseInt(value, 10), MAX_DELTA_SECONDS)
 
-        output[key] = parsedValue
+        if (key === 'min-fresh') {
+          if (!(key in output) || output[key] < parsedValue) {
+            output[key] = parsedValue
+          }
+        } else if (!(key in output) || output[key] > parsedValue) {
+          output[key] = parsedValue
+        }
 
         break
       }
       case 'private':
       case 'no-cache': {
+        if (fromMalformedQuote) {
+          output[key] = true
+          break
+        }
+
+        if (value !== undefined && value.length === 0) {
+          output[key] = true
+          break
+        }
+
         if (value) {
           // The private and no-cache directives can be unqualified (aka just
           //  `private` or `no-cache`) or qualified (w/ a value). When they're
@@ -19528,41 +20310,64 @@ function parseCacheControlHeader (header) {
           //  `no-cache="header1"`, or `no-cache="header1, header2"`
           // If we're given multiple headers, the comma messes us up since
           //  we split the full header by commas. So, let's loop through the
-          //  remaining parts in front of us until we find one that ends in a
-          //  quote. We can then just splice all of the parts in between the
-          //  starting quote and the ending quote out of the directives array
-          //  and continue parsing like normal.
+          //  remaining parts in front of us until we find one that contains a
+          //  closing quote. We can then skip the consumed quoted-list fragments and
+          //  continue parsing like normal.
           // https://www.rfc-editor.org/rfc/rfc9111.html#name-no-cache-2
           if (value[0] === '"') {
             // Something like `no-cache="some-header"` OR `no-cache="some-header, another-header"`.
+            value = trimOWSEnd(value)
 
-            // Add the first header on and cut off the leading quote
-            const headers = [value.substring(1)]
+            let fieldList = ''
+            let lastQuotedPart = i
+            let foundEndingQuote = false
+            const closingQuote = findUnescapedQuote(value, 1)
 
-            let foundEndingQuote = value[value.length - 1] === '"'
-            if (!foundEndingQuote) {
+            if (closingQuote !== -1) {
+              fieldList = value.substring(1, closingQuote)
+              foundEndingQuote = true
+            } else {
               // Something like `no-cache="some-header, another-header"`
               //  This can still be something invalid, e.g. `no-cache="some-header, ...`
+              const fieldListParts = [value.substring(1)]
+
               for (let j = i + 1; j < directives.length; j++) {
-                const nextPart = directives[j]
-                const nextPartLength = nextPart.length
+                const nextPart = trimOWS(directives[j].value)
+                const closingQuote = findUnescapedQuote(nextPart, 0)
 
-                headers.push(nextPart.trim())
+                lastQuotedPart = j
 
-                if (nextPartLength !== 0 && nextPart[nextPartLength - 1] === '"') {
+                if (closingQuote !== -1) {
+                  fieldListParts.push(nextPart.substring(0, closingQuote))
                   foundEndingQuote = true
                   break
                 }
+
+                fieldListParts.push(nextPart)
+              }
+
+              fieldList = fieldListParts.join(',')
+            }
+
+            if (!foundEndingQuote) {
+              output[key] = true
+              break
+            }
+
+            i = lastQuotedPart
+
+            const headers = fieldList.split(',')
+            let validFieldNames = true
+            for (let j = 0; j < headers.length; j++) {
+              headers[j] = trimOWS(headers[j])
+              if (!isValidHTTPToken(headers[j])) {
+                validFieldNames = false
               }
             }
 
-            if (foundEndingQuote) {
-              let lastHeader = headers[headers.length - 1]
-              if (lastHeader[lastHeader.length - 1] === '"') {
-                lastHeader = lastHeader.substring(0, lastHeader.length - 1)
-                headers[headers.length - 1] = lastHeader
-              }
-
+            if (!validFieldNames) {
+              output[key] = true
+            } else if (output[key] !== true) {
               if (key in output) {
                 output[key] = output[key].concat(headers)
               } else {
@@ -19570,11 +20375,17 @@ function parseCacheControlHeader (header) {
               }
             }
           } else {
-            // Something like `no-cache="some-header"`
-            if (key in output) {
-              output[key] = output[key].concat(value)
-            } else {
-              output[key] = [value]
+            // Something like `no-cache=some-header`
+            const fieldName = trimOWS(value)
+
+            if (!isValidHTTPToken(fieldName)) {
+              output[key] = true
+            } else if (output[key] !== true) {
+              if (key in output) {
+                output[key] = output[key].concat(fieldName)
+              } else {
+                output[key] = [fieldName]
+              }
             }
           }
 
@@ -19583,19 +20394,27 @@ function parseCacheControlHeader (header) {
       }
       // eslint-disable-next-line no-fallthrough
       case 'public':
-      case 'no-store':
       case 'must-revalidate':
       case 'proxy-revalidate':
       case 'immutable':
       case 'no-transform':
       case 'must-understand':
       case 'only-if-cached':
-        if (value) {
-          // These are qualified (something like `public=...`) when they aren't
-          //  allowed to be, skip
+        if (fromMalformedQuote || invalidNoArgumentDirectives.has(key)) {
           continue
         }
 
+        if (value !== undefined) {
+          // These are qualified (something like `public=...`) when they aren't
+          //  allowed to be, skip all instances of the malformed directive.
+          delete output[key]
+          invalidNoArgumentDirectives.add(key)
+          continue
+        }
+
+        output[key] = true
+        break
+      case 'no-store':
         output[key] = true
         break
       default:
@@ -19609,27 +20428,75 @@ function parseCacheControlHeader (header) {
 
 /**
  * @param {string | string[]} varyHeader Vary header from the server
+ * @returns {string[]}
+ */
+function splitVaryHeader (varyHeader) {
+  const values = Array.isArray(varyHeader) ? varyHeader : [varyHeader]
+  const output = []
+
+  for (let i = 0; i < values.length; i++) {
+    const parts = values[i].split(',')
+    for (let j = 0; j < parts.length; j++) {
+      output.push(parts[j])
+    }
+  }
+
+  return output
+}
+
+/**
+ * @param {string | string[]} varyHeader Vary header from the server
+ * @returns {boolean}
+ */
+function hasVaryStar (varyHeader) {
+  const values = splitVaryHeader(varyHeader)
+  for (let i = 0; i < values.length; i++) {
+    if (trimOWS(values[i]).indexOf('*') !== -1) {
+      return true
+    }
+  }
+
+  return false
+}
+
+/**
+ * @param {string | string[]} varyHeader Vary header from the server
  * @param {Record<string, string | string[]>} headers Request headers
- * @returns {Record<string, string | string[]>}
+ * @returns {Record<string, string | string[] | null> | undefined}
  */
 function parseVaryHeader (varyHeader, headers) {
-  if (typeof varyHeader === 'string' && varyHeader.includes('*')) {
+  if (hasVaryStar(varyHeader)) {
     return headers
   }
 
   const output = /** @type {Record<string, string | string[] | null>} */ ({})
 
-  const varyingHeaders = typeof varyHeader === 'string'
-    ? varyHeader.split(',')
-    : varyHeader
+  const varyingHeaders = splitVaryHeader(varyHeader)
 
   for (const header of varyingHeaders) {
-    const trimmedHeader = header.trim().toLowerCase()
+    const trimmedHeader = trimOWS(header).toLowerCase()
 
-    output[trimmedHeader] = headers[trimmedHeader] ?? null
+    if (trimmedHeader.length === 0) {
+      continue
+    }
+
+    if (!isValidHTTPToken(trimmedHeader)) {
+      return undefined
+    }
+
+    const headerValue = headers[trimmedHeader]
+    output[trimmedHeader] = Array.isArray(headerValue) ? headerValue.slice() : headerValue ?? null
   }
 
   return output
+}
+
+/**
+ * @param {string | string[]} varyHeader Vary header from the server
+ * @returns {boolean}
+ */
+function isInvalidOrWildcardVaryHeader (varyHeader) {
+  return hasVaryStar(varyHeader) || parseVaryHeader(varyHeader, {}) === undefined
 }
 
 /**
@@ -19695,7 +20562,7 @@ function assertCacheMethods (methods, name = 'CacheMethods') {
   }
 
   for (const method of methods) {
-    if (!safeHTTPMethods.includes(method)) {
+    if (!arrayIncludes(safeHTTPMethods, method)) {
       throw new TypeError(`element of ${name}-array needs to be one of following values: ${safeHTTPMethods.join(', ')}, got ${method}`)
     }
   }
@@ -19709,9 +20576,11 @@ function assertCacheMethods (methods, name = 'CacheMethods') {
  * @returns {string}
  */
 function makeDeduplicationKey (cacheKey, excludeHeaders) {
-  // Create a deterministic string key from the cache key
-  // Include origin, method, path, and sorted headers
-  let key = `${cacheKey.origin}:${cacheKey.method}:${cacheKey.path}`
+  // Use JSON.stringify to produce a collision-resistant key.
+  // Previous format used `:` and `=` delimiters without escaping, which
+  // allowed different header sets to produce identical keys (e.g.
+  // {a:"x:b=y"} vs {a:"x", b:"y"}). See: https://github.com/nodejs/undici/issues/5012
+  const headers = {}
 
   if (cacheKey.headers) {
     const sortedHeaders = Object.keys(cacheKey.headers).sort()
@@ -19720,12 +20589,11 @@ function makeDeduplicationKey (cacheKey, excludeHeaders) {
       if (excludeHeaders?.has(header.toLowerCase())) {
         continue
       }
-      const value = cacheKey.headers[header]
-      key += `:${header}=${Array.isArray(value) ? value.join(',') : value}`
+      headers[header] = cacheKey.headers[header]
     }
   }
 
-  return key
+  return JSON.stringify([cacheKey.origin, cacheKey.method, cacheKey.path, headers])
 }
 
 module.exports = {
@@ -19734,7 +20602,10 @@ module.exports = {
   assertCacheKey,
   assertCacheValue,
   parseCacheControlHeader,
+  hasInvalidCacheControlDirective,
   parseVaryHeader,
+  hasVaryStar,
+  isInvalidOrWildcardVaryHeader,
   isEtagUsable,
   assertCacheMethods,
   assertCacheStore,
@@ -19766,6 +20637,26 @@ function parseHttpDate (date) {
     case ' ': return parseAscTimeDate(date)
     default: return parseRfc850Date(date)
   }
+}
+
+function makeDate (year, monthIdx, day, hour, minute, second, weekday) {
+  const result = new Date(Date.UTC(year, monthIdx, day, hour, minute, second))
+
+  // Date.UTC treats years 0-99 as 1900-1999. Reset the full year so component
+  // checks below validate the HTTP date as written.
+  if (year >= 0 && year <= 99) {
+    result.setUTCFullYear(year)
+  }
+
+  return result.getUTCFullYear() === year &&
+    result.getUTCMonth() === monthIdx &&
+    result.getUTCDate() === day &&
+    result.getUTCHours() === hour &&
+    result.getUTCMinutes() === minute &&
+    result.getUTCSeconds() === second &&
+    result.getUTCDay() === weekday
+    ? result
+    : undefined
 }
 
 /**
@@ -19974,8 +20865,7 @@ function parseImfDate (date) {
     second = (code1 - 48) * 10 + (code2 - 48) // Convert ASCII codes to number
   }
 
-  const result = new Date(Date.UTC(year, monthIdx, day, hour, minute, second))
-  return result.getUTCDay() === weekday ? result : undefined
+  return makeDate(year, monthIdx, day, hour, minute, second, weekday)
 }
 
 /**
@@ -20179,8 +21069,7 @@ function parseAscTimeDate (date) {
   }
   const year = (yearDigit1 - 48) * 1000 + (yearDigit2 - 48) * 100 + (yearDigit3 - 48) * 10 + (yearDigit4 - 48)
 
-  const result = new Date(Date.UTC(year, monthIdx, day, hour, minute, second))
-  return result.getUTCDay() === weekday ? result : undefined
+  return makeDate(year, monthIdx, day, hour, minute, second, weekday)
 }
 
 /**
@@ -20394,8 +21283,7 @@ function parseRfc850Date (date) {
     second = (code1 - 48) * 10 + (code2 - 48) // Convert ASCII codes to number
   }
 
-  const result = new Date(Date.UTC(year, monthIdx, day, hour, minute, second))
-  return result.getUTCDay() === weekday ? result : undefined
+  return makeDate(year, monthIdx, day, hour, minute, second, weekday)
 }
 
 module.exports = {
@@ -22368,7 +23256,6 @@ const { collectASequenceOfCodePointsFast } = __nccwpck_require__(5640)
 const { maxNameValuePairSize, maxAttributeValueSize } = __nccwpck_require__(7064)
 const { isCTLExcludingHtab } = __nccwpck_require__(361)
 const assert = __nccwpck_require__(4589)
-const { unescape: qsUnescape } = __nccwpck_require__(1792)
 
 /**
  * @description Parses the field-value attributes of a set-cookie header string.
@@ -22446,7 +23333,7 @@ function parseSetCookie (header) {
   // store arbitrary data in a cookie-value SHOULD encode that data, for
   // example, using Base64 [RFC4648].
   return {
-    name, value: qsUnescape(value), ...parseUnparsedAttributes(unparsedAttributes)
+    name, value, ...parseUnparsedAttributes(unparsedAttributes)
   }
 }
 
@@ -22644,32 +23531,25 @@ function parseUnparsedAttributes (unparsedAttributes, cookieAttributeList = {}) 
     // If the attribute-name case-insensitively matches the string
     // "SameSite", the user agent MUST process the cookie-av as follows:
 
-    // 1. Let enforcement be "Default".
-    let enforcement = 'Default'
-
     const attributeValueLowercase = attributeValue.toLowerCase()
-    // 2. If cookie-av's attribute-value is a case-insensitive match for
-    //    "None", set enforcement to "None".
-    if (attributeValueLowercase.includes('none')) {
-      enforcement = 'None'
-    }
 
-    // 3. If cookie-av's attribute-value is a case-insensitive match for
-    //    "Strict", set enforcement to "Strict".
-    if (attributeValueLowercase.includes('strict')) {
-      enforcement = 'Strict'
+    // 1. If cookie-av's attribute-value is a case-insensitive match for
+    //    "None", append an attribute to the cookie-attribute-list with an
+    //    attribute-name of "SameSite" and an attribute-value of "None".
+    if (attributeValueLowercase === 'none') {
+      cookieAttributeList.sameSite = 'None'
+    } else if (attributeValueLowercase === 'strict') {
+      // 2. If cookie-av's attribute-value is a case-insensitive match for
+      //    "Strict", append an attribute to the cookie-attribute-list with
+      //    an attribute-name of "SameSite" and an attribute-value of
+      //    "Strict".
+      cookieAttributeList.sameSite = 'Strict'
+    } else if (attributeValueLowercase === 'lax') {
+      // 3. If cookie-av's attribute-value is a case-insensitive match for
+      //    "Lax", append an attribute to the cookie-attribute-list with an
+      //    attribute-name of "SameSite" and an attribute-value of "Lax".
+      cookieAttributeList.sameSite = 'Lax'
     }
-
-    // 4. If cookie-av's attribute-value is a case-insensitive match for
-    //    "Lax", set enforcement to "Lax".
-    if (attributeValueLowercase.includes('lax')) {
-      enforcement = 'Lax'
-    }
-
-    // 5. Append an attribute to the cookie-attribute-list with an
-    //    attribute-name of "SameSite" and an attribute-value of
-    //    enforcement.
-    cookieAttributeList.sameSite = enforcement
   } else {
     cookieAttributeList.unparsed ??= []
 
@@ -22799,7 +23679,7 @@ function validateCookiePath (path) {
 
     if (
       code < 0x20 || // exclude CTLs (0-31)
-      code === 0x7F || // DEL
+      code > 0x7E || // exclude DEL and non-ascii
       code === 0x3B // ;
     ) {
       throw new Error('Invalid cookie path')
@@ -22808,16 +23688,80 @@ function validateCookiePath (path) {
 }
 
 /**
- * I have no idea why these values aren't allowed to be honest,
- * but Deno tests these. - Khafra
+ * <let-dig> ::= <letter> | <digit>
+ *
+ * <letter> ::= any one of the 52 alphabetic characters A through Z in
+ * upper case and a through z in lower case
+ *
+ * <digit> ::= any one of the ten digits 0 through 9r
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc1034#section-3.5
+ * @param {number} code
+ */
+function isLetterOrDigit (code) {
+  return (
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x5A) || // A-Z
+    (code >= 0x61 && code <= 0x7A) // a-z
+  )
+}
+
+/**
+ * Validates a cookie domain against the "preferred name syntax".
+ *
+ * <domain>      ::= <subdomain> | " "
+ * <subdomain>   ::= <label> | <subdomain> "." <label>
+ * <label>       ::= <let-dig> [ [ <ldh-str> ] <let-dig> ]
+ * <ldh-str>     ::= <let-dig-hyp> | <let-dig-hyp> <ldh-str>
+ * <let-dig-hyp> ::= <let-dig> | "-"
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc1034#section-3.5
+ * @see https://www.rfc-editor.org/rfc/rfc1123#section-2.1
+ * @see https://www.rfc-editor.org/rfc/rfc1035#section-2.3.4
  * @param {string} domain
  */
 function validateCookieDomain (domain) {
-  if (
-    domain.startsWith('-') ||
-    domain.endsWith('.') ||
-    domain.endsWith('-')
-  ) {
+  // <domain> ::= <subdomain> | " "
+  if (domain === ' ') {
+    return
+  }
+
+  if (domain.length > 255) {
+    throw new Error('Invalid cookie domain')
+  }
+
+  let labelLength = 0
+
+  for (let i = 0; i < domain.length; ++i) {
+    const code = domain.charCodeAt(i)
+
+    if (code === 0x2E) {
+      if (labelLength === 0) {
+        throw new Error('Invalid cookie domain')
+      }
+
+      if (domain.charCodeAt(i - 1) === 0x2D) { // "-"
+        throw new Error('Invalid cookie domain')
+      }
+
+      labelLength = 0
+      continue
+    }
+
+    if (labelLength === 0 && !isLetterOrDigit(code)) {
+      throw new Error('Invalid cookie domain')
+    }
+
+    if (!isLetterOrDigit(code) && code !== 0x2D) { // "-"
+      throw new Error('Invalid cookie domain')
+    }
+
+    if (++labelLength > 63) {
+      throw new Error('Invalid cookie domain')
+    }
+  }
+
+  if (labelLength === 0 || domain.charCodeAt(domain.length - 1) === 0x2D) { // "-"
     throw new Error('Invalid cookie domain')
   }
 }
@@ -22960,7 +23904,13 @@ function stringify (cookie) {
 
     const [key, ...value] = part.split('=')
 
-    out.push(`${key.trim()}=${value.join('=')}`)
+    const trimmedKey = key.trim()
+    const joinedValue = value.join('=')
+
+    validateCookieName(trimmedKey)
+    validateCookieValue(joinedValue)
+
+    out.push(`${trimmedKey}=${joinedValue}`)
   }
 
   return out.join('; ')
@@ -25401,7 +26351,7 @@ function multipartFormDataParser (input, mimeType) {
  * Parses content-disposition attributes (e.g., name="value" or filename*=utf-8''encoded)
  * @param {Buffer} input
  * @param {{ position: number }} position
- * @returns {{ name: string, value: string }}
+ * @returns {{ name: string, value: string, extended: boolean } | null}
  */
 function parseContentDispositionAttribute (input, position) {
   // Skip leading semicolon and whitespace
@@ -25501,7 +26451,7 @@ function parseContentDispositionAttribute (input, position) {
     value = decoder.decode(tokenValue)
   }
 
-  return { name: attrNameStr, value }
+  return { name: attrNameStr, value, extended: isExtended }
 }
 
 /**
@@ -25565,6 +26515,9 @@ function parseMultipartFormDataHeaders (input, position) {
     switch (bufferToLowerCasedHeaderName(headerName)) {
       case 'content-disposition': {
         name = filename = null
+        // Track whether filename was set from the extended (RFC 5987) form so
+        // a subsequent legacy `filename` attribute does not override it.
+        let filenameIsExtended = false
 
         // Collect the disposition type (should be "form-data")
         const dispositionType = collectASequenceOfBytes(
@@ -25580,8 +26533,8 @@ function parseMultipartFormDataHeaders (input, position) {
         // Parse attributes recursively until CRLF
         while (
           position.position < input.length &&
-          input[position.position] !== 0x0d &&
-          input[position.position + 1] !== 0x0a
+          (input[position.position] !== 0x0d ||
+          input[position.position + 1] !== 0x0a)
         ) {
           const attribute = parseContentDispositionAttribute(input, position)
 
@@ -25592,7 +26545,15 @@ function parseMultipartFormDataHeaders (input, position) {
           if (attribute.name === 'name') {
             name = attribute.value
           } else if (attribute.name === 'filename') {
-            filename = attribute.value
+            // Per RFC 5987 §4.1, when both legacy and extended forms of the
+            // same parameter are present, the extended (filename*) form takes
+            // precedence regardless of the order they appear in.
+            if (attribute.extended) {
+              filename = attribute.value
+              filenameIsExtended = true
+            } else if (!filenameIsExtended) {
+              filename = attribute.value
+            }
           }
         }
 
@@ -25645,7 +26606,7 @@ function parseMultipartFormDataHeaders (input, position) {
 
     // 2.9. If position does not point to a sequence of bytes starting with 0x0D 0x0A
     //      (CR LF), return failure. Otherwise, advance position by 2 (past the newline).
-    if (input[position.position] !== 0x0d && input[position.position + 1] !== 0x0a) {
+    if (input[position.position] !== 0x0d || input[position.position + 1] !== 0x0a) {
       throw parsingError('expected CRLF')
     } else {
       position.position += 2
@@ -27852,7 +28813,7 @@ function fetchFinale (fetchParams, response) {
       let responseStatus = 0
 
       // 7. If fetchParams’s request’s mode is not "navigate" or response’s has-cross-origin-redirects is false:
-      if (fetchParams.request.mode !== 'navigator' || !response.hasCrossOriginRedirects) {
+      if (fetchParams.request.mode !== 'navigate' || !response.hasCrossOriginRedirects) {
         // 1. Set responseStatus to response’s status.
         responseStatus = response.status
 
@@ -28255,7 +29216,10 @@ async function httpNetworkOrCacheFetch (
   //    8. If contentLengthHeaderValue is non-null, then append
   //    `Content-Length`/contentLengthHeaderValue to httpRequest’s header
   //    list.
-  if (contentLengthHeaderValue != null) {
+  if (
+    contentLengthHeaderValue != null &&
+    !httpRequest.headersList.contains('content-length', true)
+  ) {
     httpRequest.headersList.append('content-length', contentLengthHeaderValue, true)
   }
 
@@ -28466,12 +29430,25 @@ async function httpNetworkOrCacheFetch (
   // 14. If response’s status is 401, httpRequest’s response tainting is not "cors",
   //     includeCredentials is true, and request’s traversable for user prompts is
   //     a traversable navigable:
-  if (response.status === 401 && httpRequest.responseTainting !== 'cors' && includeCredentials && isTraversableNavigable(request.traversableForUserPrompts)) {
+  //
+  //     In Node.js there is no traversable navigable to prompt the user, but we
+  //     still need to handle URL-embedded credentials so authentication retries
+  //     for WebSocket handshakes continue to work.
+  if (response.status === 401 && httpRequest.responseTainting !== 'cors' && includeCredentials && (
+    request.useURLCredentials !== undefined ||
+    isTraversableNavigable(request.traversableForUserPrompts)
+  )) {
     // 2. If request’s body is non-null, then:
     if (request.body != null) {
       // 1. If request’s body’s source is null, then return a network error.
       if (request.body.source == null) {
-        return makeNetworkError('expected non-null body source')
+        // Note: In Node.js, this code path should not be reached because
+        // isTraversableNavigable() returns false for non-navigable contexts.
+        // However, we handle it gracefully by returning the response instead of
+        // a network error, as we won't actually retry the request.
+        // This aligns with the Fetch spec discussion in whatwg/fetch#1132,
+        // which allows implementations flexibility when credentials can't be obtained.
+        return response
       }
 
       // 2. Set request’s body to the body of the result of safely extracting
@@ -32446,8 +33423,10 @@ function includesCredentials (url) {
  * @param {object|string} navigable
  */
 function isTraversableNavigable (navigable) {
-  // TODO
-  return true
+  // Returns true only if we have an actual traversable navigable object
+  // that can prompt the user for credentials. In Node.js, this will always
+  // be false since there's no Window object or navigable.
+  return navigable != null && navigable !== 'client' && navigable !== 'no-traversable'
 }
 
 class EnvironmentSettingsObjectBase {
@@ -33269,10 +34248,10 @@ webidl.util.ConvertToInt = function (V, bitLength, signedness, flags) {
   } else {
     // 3. Otherwise:
 
-    // 1. Let lowerBound be -2^bitLength − 1.
-    lowerBound = Math.pow(-2, bitLength) - 1
+    // 1. Let lowerBound be -2^(bitLength − 1).
+    lowerBound = -Math.pow(2, bitLength - 1)
 
-    // 2. Let upperBound be 2^bitLength − 1 − 1.
+    // 2. Let upperBound be 2^(bitLength − 1) − 1.
     upperBound = Math.pow(2, bitLength - 1) - 1
   }
 
@@ -33351,9 +34330,9 @@ webidl.util.ConvertToInt = function (V, bitLength, signedness, flags) {
   // 10. Set x to x modulo 2^bitLength.
   x = x % Math.pow(2, bitLength)
 
-  // 11. If signedness is "signed" and x ≥ 2^bitLength − 1,
+  // 11. If signedness is "signed" and x ≥ 2^(bitLength − 1),
   //    then return x − 2^bitLength.
-  if (signedness === 'signed' && x >= Math.pow(2, bitLength) - 1) {
+  if (signedness === 'signed' && x >= Math.pow(2, bitLength - 1)) {
     return x - Math.pow(2, bitLength)
   }
 
@@ -35052,40 +36031,35 @@ const tail = Buffer.from([0x00, 0x00, 0xff, 0xff])
 const kBuffer = Symbol('kBuffer')
 const kLength = Symbol('kLength')
 
-// Default maximum decompressed message size: 4 MB
-const kDefaultMaxDecompressedSize = 4 * 1024 * 1024
-
 class PerMessageDeflate {
   /** @type {import('node:zlib').InflateRaw} */
   #inflate
 
   #options = {}
 
-  /** @type {boolean} */
-  #aborted = false
-
-  /** @type {Function|null} */
-  #currentCallback = null
+  #maxPayloadSize = 0
 
   /**
    * @param {Map<string, string>} extensions
    */
-  constructor (extensions) {
+  constructor (extensions, options) {
     this.#options.serverNoContextTakeover = extensions.has('server_no_context_takeover')
     this.#options.serverMaxWindowBits = extensions.get('server_max_window_bits')
+
+    this.#maxPayloadSize = options.maxPayloadSize
   }
 
+  /**
+   * Decompress a compressed payload.
+   * @param {Buffer} chunk Compressed data
+   * @param {boolean} fin Final fragment flag
+   * @param {Function} callback Callback function
+   */
   decompress (chunk, fin, callback) {
     // An endpoint uses the following algorithm to decompress a message.
     // 1.  Append 4 octets of 0x00 0x00 0xff 0xff to the tail end of the
     //     payload of the message.
     // 2.  Decompress the resulting data using DEFLATE.
-
-    if (this.#aborted) {
-      callback(new MessageSizeExceededError())
-      return
-    }
-
     if (!this.#inflate) {
       let windowBits = Z_DEFAULT_WINDOWBITS
 
@@ -35108,23 +36082,12 @@ class PerMessageDeflate {
       this.#inflate[kLength] = 0
 
       this.#inflate.on('data', (data) => {
-        if (this.#aborted) {
-          return
-        }
-
         this.#inflate[kLength] += data.length
 
-        if (this.#inflate[kLength] > kDefaultMaxDecompressedSize) {
-          this.#aborted = true
+        if (this.#maxPayloadSize > 0 && this.#inflate[kLength] > this.#maxPayloadSize) {
+          callback(new MessageSizeExceededError())
           this.#inflate.removeAllListeners()
-          this.#inflate.destroy()
           this.#inflate = null
-
-          if (this.#currentCallback) {
-            const cb = this.#currentCallback
-            this.#currentCallback = null
-            cb(new MessageSizeExceededError())
-          }
           return
         }
 
@@ -35137,14 +36100,13 @@ class PerMessageDeflate {
       })
     }
 
-    this.#currentCallback = callback
     this.#inflate.write(chunk)
     if (fin) {
       this.#inflate.write(tail)
     }
 
     this.#inflate.flush(() => {
-      if (this.#aborted || !this.#inflate) {
+      if (!this.#inflate) {
         return
       }
 
@@ -35152,7 +36114,6 @@ class PerMessageDeflate {
 
       this.#inflate[kBuffer].length = 0
       this.#inflate[kLength] = 0
-      this.#currentCallback = null
 
       callback(null, full)
     })
@@ -35209,18 +36170,27 @@ class ByteParser extends Writable {
   /** @type {import('./websocket').Handler} */
   #handler
 
+  /** @type {number} */
+  #maxFragments
+
+  /** @type {number} */
+  #maxPayloadSize
+
   /**
    * @param {import('./websocket').Handler} handler
    * @param {Map<string, string>|null} extensions
+   * @param {{ maxFragments?: number, maxPayloadSize?: number }} [options]
    */
-  constructor (handler, extensions) {
+  constructor (handler, extensions, options = {}) {
     super()
 
     this.#handler = handler
     this.#extensions = extensions == null ? new Map() : extensions
+    this.#maxFragments = options.maxFragments ?? 0
+    this.#maxPayloadSize = options.maxPayloadSize ?? 0
 
     if (this.#extensions.has('permessage-deflate')) {
-      this.#extensions.set('permessage-deflate', new PerMessageDeflate(extensions))
+      this.#extensions.set('permessage-deflate', new PerMessageDeflate(extensions, options))
     }
   }
 
@@ -35234,6 +36204,19 @@ class ByteParser extends Writable {
     this.#loop = true
 
     this.run(callback)
+  }
+
+  #validatePayloadLength () {
+    if (
+      this.#maxPayloadSize > 0 &&
+      !isControlFrame(this.#info.opcode) &&
+      this.#info.payloadLength + this.#fragmentsBytes > this.#maxPayloadSize
+    ) {
+      failWebsocketConnection(this.#handler, 1009, 'Payload size exceeds maximum allowed size')
+      return false
+    }
+
+    return true
   }
 
   /**
@@ -35324,6 +36307,10 @@ class ByteParser extends Writable {
         if (payloadLength <= 125) {
           this.#info.payloadLength = payloadLength
           this.#state = parserStates.READ_DATA
+
+          if (!this.#validatePayloadLength()) {
+            return
+          }
         } else if (payloadLength === 126) {
           this.#state = parserStates.PAYLOADLENGTH_16
         } else if (payloadLength === 127) {
@@ -35348,6 +36335,10 @@ class ByteParser extends Writable {
 
         this.#info.payloadLength = buffer.readUInt16BE(0)
         this.#state = parserStates.READ_DATA
+
+        if (!this.#validatePayloadLength()) {
+          return
+        }
       } else if (this.#state === parserStates.PAYLOADLENGTH_64) {
         if (this.#byteOffset < 8) {
           return callback()
@@ -35370,6 +36361,10 @@ class ByteParser extends Writable {
 
         this.#info.payloadLength = lower
         this.#state = parserStates.READ_DATA
+
+        if (!this.#validatePayloadLength()) {
+          return
+        }
       } else if (this.#state === parserStates.READ_DATA) {
         if (this.#byteOffset < this.#info.payloadLength) {
           return callback()
@@ -35382,7 +36377,9 @@ class ByteParser extends Writable {
           this.#state = parserStates.INFO
         } else {
           if (!this.#info.compressed) {
-            this.writeFragments(body)
+            if (!this.writeFragments(body)) {
+              return
+            }
 
             // If the frame is not fragmented, a message has been received.
             // If the frame is fragmented, it will terminate with a fin bit set
@@ -35394,29 +36391,41 @@ class ByteParser extends Writable {
 
             this.#state = parserStates.INFO
           } else {
-            this.#extensions.get('permessage-deflate').decompress(body, this.#info.fin, (error, data) => {
-              if (error) {
-                // Use 1009 (Message Too Big) for decompression size limit errors
-                const code = error instanceof MessageSizeExceededError ? 1009 : 1007
-                failWebsocketConnection(this.#handler, code, error.message)
-                return
-              }
+            this.#extensions.get('permessage-deflate').decompress(
+              body,
+              this.#info.fin,
+              (error, data) => {
+                if (error) {
+                  const code = error instanceof MessageSizeExceededError ? 1009 : 1007
+                  failWebsocketConnection(this.#handler, code, error.message)
+                  return
+                }
 
-              this.writeFragments(data)
+                if (!this.writeFragments(data)) {
+                  return
+                }
 
-              if (!this.#info.fin) {
-                this.#state = parserStates.INFO
+                // Check cumulative fragment size
+                if (this.#maxPayloadSize > 0 && this.#fragmentsBytes > this.#maxPayloadSize) {
+                  failWebsocketConnection(this.#handler, 1009, new MessageSizeExceededError().message)
+                  return
+                }
+
+                if (!this.#info.fin) {
+                  this.#state = parserStates.INFO
+                  this.#loop = true
+                  this.run(callback)
+                  return
+                }
+
+                websocketMessageReceived(this.#handler, this.#info.binaryType, this.consumeFragments())
+
                 this.#loop = true
+                this.#state = parserStates.INFO
                 this.run(callback)
-                return
-              }
-
-              websocketMessageReceived(this.#handler, this.#info.binaryType, this.consumeFragments())
-
-              this.#loop = true
-              this.#state = parserStates.INFO
-              this.run(callback)
-            })
+              },
+              this.#fragmentsBytes
+            )
 
             this.#loop = false
             break
@@ -35475,8 +36484,17 @@ class ByteParser extends Writable {
   }
 
   writeFragments (fragment) {
+    if (
+      this.#maxFragments > 0 &&
+      this.#fragments.length === this.#maxFragments
+    ) {
+      failWebsocketConnection(this.#handler, 1008, 'Too many message fragments')
+      return false
+    }
+
     this.#fragmentsBytes += fragment.length
     this.#fragments.push(fragment)
+    return true
   }
 
   consumeFragments () {
@@ -36115,7 +37133,14 @@ class WebSocketStream {
   #onConnectionEstablished (response, parsedExtensions) {
     this.#handler.socket = response.socket
 
-    const parser = new ByteParser(this.#handler, parsedExtensions)
+    // Get options from dispatcher options
+    const maxFragments = this.#handler.controller.dispatcher?.webSocketOptions?.maxFragments
+    const maxPayloadSize = this.#handler.controller.dispatcher?.webSocketOptions?.maxPayloadSize
+
+    const parser = new ByteParser(this.#handler, parsedExtensions, {
+      maxFragments,
+      maxPayloadSize
+    })
     parser.on('drain', () => this.#handler.onParserDrain())
     parser.on('error', (err) => this.#handler.onParserError(err))
 
@@ -36140,12 +37165,6 @@ class WebSocketStream {
     const readable = new ReadableStream({
       start: (controller) => {
         this.#readableStreamController = controller
-      },
-      pull (controller) {
-        let chunk
-        while (controller.desiredSize > 0 && (chunk = response.socket.read()) !== null) {
-          controller.enqueue(chunk)
-        }
       },
       cancel: (reason) => this.#cancel(reason)
     })
@@ -36195,7 +37214,7 @@ class WebSocketStream {
       try {
         chunk = utf8Decode(data)
       } catch {
-        failWebsocketConnection(this.#handler, 'Received invalid UTF-8 in text frame.')
+        failWebsocketConnection(this.#handler, 1007, 'Received invalid UTF-8 in text frame.')
         return
       }
     } else if (type === opcodes.BINARY) {
@@ -37185,7 +38204,14 @@ class WebSocket extends EventTarget {
     // once this happens, the connection is open
     this.#handler.socket = response.socket
 
-    const parser = new ByteParser(this.#handler, parsedExtensions)
+    const webSocketOptions = this.#handler.controller.dispatcher?.webSocketOptions
+    const maxFragments = webSocketOptions?.maxFragments
+    const maxPayloadSize = webSocketOptions?.maxPayloadSize
+
+    const parser = new ByteParser(this.#handler, parsedExtensions, {
+      maxFragments,
+      maxPayloadSize
+    })
     parser.on('drain', () => this.#handler.onParserDrain())
     parser.on('error', (err) => this.#handler.onParserError(err))
 
@@ -40009,6 +41035,68 @@ function fmtLong(ms) {
 function plural(ms, msAbs, n, name) {
   var isPlural = msAbs >= n * 1.5;
   return Math.round(ms / n) + ' ' + name + (isPlural ? 's' : '');
+}
+
+
+/***/ }),
+
+/***/ 3313:
+/***/ ((module) => {
+
+module.exports = Pend;
+
+function Pend() {
+  this.pending = 0;
+  this.max = Infinity;
+  this.listeners = [];
+  this.waiting = [];
+  this.error = null;
+}
+
+Pend.prototype.go = function(fn) {
+  if (this.pending < this.max) {
+    pendGo(this, fn);
+  } else {
+    this.waiting.push(fn);
+  }
+};
+
+Pend.prototype.wait = function(cb) {
+  if (this.pending === 0) {
+    cb(this.error);
+  } else {
+    this.listeners.push(cb);
+  }
+};
+
+Pend.prototype.hold = function() {
+  return pendHold(this);
+};
+
+function pendHold(self) {
+  self.pending += 1;
+  var called = false;
+  return onCb;
+  function onCb(err) {
+    if (called) throw new Error("callback called twice");
+    called = true;
+    self.error = self.error || err;
+    self.pending -= 1;
+    if (self.waiting.length > 0 && self.pending < self.max) {
+      pendGo(self, self.waiting.shift());
+    } else if (self.pending === 0) {
+      var listeners = self.listeners;
+      self.listeners = [];
+      listeners.forEach(cbListener);
+    }
+  }
+  function cbListener(listener) {
+    listener(self.error);
+  }
+}
+
+function pendGo(self, fn) {
+  fn(pendHold(self));
 }
 
 
@@ -43357,7 +44445,13 @@ function processHeader (request, key, val) {
       } else if (typeof val[i] === 'object') {
         throw new InvalidArgumentError(`invalid ${key} header`)
       } else {
-        arr.push(`${val[i]}`)
+        // Coerce primitives (and reject unsafe coercions such as functions
+        // with a crafted toString/Symbol.toPrimitive).
+        const str = `${val[i]}`
+        if (!isValidHeaderValue(str)) {
+          throw new InvalidArgumentError(`invalid ${key} header`)
+        }
+        arr.push(str)
       }
     }
     val = arr
@@ -43368,7 +44462,12 @@ function processHeader (request, key, val) {
   } else if (val === null) {
     val = ''
   } else {
+    // Coerce primitives (and reject unsafe coercions such as functions
+    // with a crafted toString/Symbol.toPrimitive).
     val = `${val}`
+    if (!isValidHeaderValue(val)) {
+      throw new InvalidArgumentError(`invalid ${key} header`)
+    }
   }
 
   if (headerName === 'host') {
@@ -44405,7 +45504,6 @@ function defaultFactory (origin, opts) {
 
 class Agent extends DispatcherBase {
   constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
-
     if (typeof factory !== 'function') {
       throw new InvalidArgumentError('factory must be a function.')
     }
@@ -44746,6 +45844,7 @@ const {
   RequestContentLengthMismatchError,
   ResponseContentLengthMismatchError,
   RequestAbortedError,
+  InvalidArgumentError,
   HeadersTimeoutError,
   HeadersOverflowError,
   SocketError,
@@ -44793,6 +45892,9 @@ const EMPTY_BUF = Buffer.alloc(0)
 const FastBuffer = Buffer[Symbol.species]
 const addListener = util.addListener
 const removeAllListeners = util.removeAllListeners
+const kIdleSocketValidation = Symbol('kIdleSocketValidation')
+const kIdleSocketValidationTimeout = Symbol('kIdleSocketValidationTimeout')
+const kSocketUsed = Symbol('kSocketUsed')
 
 let extractBody
 
@@ -45015,27 +46117,69 @@ class Parser {
 
       const offset = llhttp.llhttp_get_error_pos(this.ptr) - currentBufferPtr
 
-      if (ret === constants.ERROR.PAUSED_UPGRADE) {
-        this.onUpgrade(data.slice(offset))
-      } else if (ret === constants.ERROR.PAUSED) {
-        this.paused = true
-        socket.unshift(data.slice(offset))
-      } else if (ret !== constants.ERROR.OK) {
-        const ptr = llhttp.llhttp_get_error_reason(this.ptr)
-        let message = ''
-        /* istanbul ignore else: difficult to make a test case for */
-        if (ptr) {
-          const len = new Uint8Array(llhttp.memory.buffer, ptr).indexOf(0)
-          message =
-            'Response does not match the HTTP/1.1 protocol (' +
-            Buffer.from(llhttp.memory.buffer, ptr, len).toString() +
-            ')'
+      if (ret !== constants.ERROR.OK) {
+        const body = data.subarray(offset)
+
+        if (ret === constants.ERROR.PAUSED_UPGRADE) {
+          this.onUpgrade(body)
+        } else if (ret === constants.ERROR.PAUSED) {
+          this.paused = true
+          socket.unshift(body)
+        } else {
+          throw this.createError(ret, body)
         }
-        throw new HTTPParserError(message, constants.ERROR[ret], data.slice(offset))
       }
     } catch (err) {
       util.destroy(socket, err)
     }
+  }
+
+  finish () {
+    assert(currentParser === null)
+    assert(this.ptr != null)
+    assert(!this.paused)
+
+    const { llhttp } = this
+
+    let ret
+
+    try {
+      currentParser = this
+      ret = llhttp.llhttp_finish(this.ptr)
+    } finally {
+      currentParser = null
+    }
+
+    if (ret === constants.ERROR.OK) {
+      return null
+    }
+
+    if (ret === constants.ERROR.PAUSED || ret === constants.ERROR.PAUSED_UPGRADE) {
+      this.paused = true
+      return null
+    }
+
+    return this.createError(ret, EMPTY_BUF)
+  }
+
+  createError (ret, data) {
+    const { llhttp, contentLength, bytesRead } = this
+
+    if (contentLength && bytesRead !== parseInt(contentLength, 10)) {
+      return new ResponseContentLengthMismatchError()
+    }
+
+    const ptr = llhttp.llhttp_get_error_reason(this.ptr)
+    let message = ''
+    if (ptr) {
+      const len = new Uint8Array(llhttp.memory.buffer, ptr).indexOf(0)
+      message =
+        'Response does not match the HTTP/1.1 protocol (' +
+        Buffer.from(llhttp.memory.buffer, ptr, len).toString() +
+        ')'
+    }
+
+    return new HTTPParserError(message, constants.ERROR[ret], data)
   }
 
   destroy () {
@@ -45062,6 +46206,11 @@ class Parser {
 
     /* istanbul ignore next: difficult to make a test case for */
     if (socket.destroyed) {
+      return -1
+    }
+
+    if (client[kRunning] === 0) {
+      util.destroy(socket, new SocketError('bad response', util.getSocketInfo(socket)))
       return -1
     }
 
@@ -45165,6 +46314,11 @@ class Parser {
 
     /* istanbul ignore next: difficult to make a test case for */
     if (socket.destroyed) {
+      return -1
+    }
+
+    if (client[kRunning] === 0) {
+      util.destroy(socket, new SocketError('bad response', util.getSocketInfo(socket)))
       return -1
     }
 
@@ -45341,6 +46495,7 @@ class Parser {
     request.onComplete(headers)
 
     client[kQueue][client[kRunningIdx]++] = null
+    socket[kSocketUsed] = true
 
     if (socket[kWriting]) {
       assert(client[kRunning] === 0)
@@ -45399,6 +46554,9 @@ async function connectH1 (client, socket) {
   socket[kWriting] = false
   socket[kReset] = false
   socket[kBlocking] = false
+  socket[kIdleSocketValidation] = 0
+  socket[kIdleSocketValidationTimeout] = null
+  socket[kSocketUsed] = false
   socket[kParser] = new Parser(client, socket, llhttpInstance)
 
   addListener(socket, 'error', function (err) {
@@ -45409,8 +46567,11 @@ async function connectH1 (client, socket) {
     // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
     // to the user.
     if (err.code === 'ECONNRESET' && parser.statusCode && !parser.shouldKeepAlive) {
-      // We treat all incoming data so for as a valid response.
-      parser.onMessageComplete()
+      const parserErr = parser.finish()
+      if (parserErr) {
+        this[kError] = parserErr
+        this[kClient][kOnError](parserErr)
+      }
       return
     }
 
@@ -45429,8 +46590,10 @@ async function connectH1 (client, socket) {
     const parser = this[kParser]
 
     if (parser.statusCode && !parser.shouldKeepAlive) {
-      // We treat all incoming data so far as a valid response.
-      parser.onMessageComplete()
+      const parserErr = parser.finish()
+      if (parserErr) {
+        util.destroy(this, parserErr)
+      }
       return
     }
 
@@ -45440,10 +46603,11 @@ async function connectH1 (client, socket) {
     const client = this[kClient]
     const parser = this[kParser]
 
+    clearIdleSocketValidation(this)
+
     if (parser) {
       if (!this[kError] && parser.statusCode && !parser.shouldKeepAlive) {
-        // We treat all incoming data so far as a valid response.
-        parser.onMessageComplete()
+        this[kError] = parser.finish() || this[kError]
       }
 
       this[kParser].destroy()
@@ -45506,7 +46670,7 @@ async function connectH1 (client, socket) {
       return socket.destroyed
     },
     busy (request) {
-      if (socket[kWriting] || socket[kReset] || socket[kBlocking]) {
+      if (socket[kWriting] || socket[kReset] || socket[kBlocking] || socket[kIdleSocketValidation] === 1) {
         return true
       }
 
@@ -45544,6 +46708,31 @@ async function connectH1 (client, socket) {
   }
 }
 
+function clearIdleSocketValidation (socket) {
+  if (socket[kIdleSocketValidationTimeout]) {
+    clearTimeout(socket[kIdleSocketValidationTimeout])
+    socket[kIdleSocketValidationTimeout] = null
+  }
+
+  socket[kIdleSocketValidation] = 0
+}
+
+function scheduleIdleSocketValidation (client, socket) {
+  socket[kIdleSocketValidation] = 1
+  socket[kIdleSocketValidationTimeout] = setTimeout(() => {
+    socket[kIdleSocketValidationTimeout] = null
+    socket[kIdleSocketValidation] = 2
+
+    if (client[kSocket] === socket && !socket.destroyed) {
+      client[kResume]()
+    }
+  }, 0)
+  socket[kIdleSocketValidationTimeout].unref?.()
+}
+
+/**
+ * @param {import('./client.js')} client
+ */
 function resumeH1 (client) {
   const socket = client[kSocket]
 
@@ -45556,6 +46745,32 @@ function resumeH1 (client) {
     } else if (socket[kNoRef] && socket.ref) {
       socket.ref()
       socket[kNoRef] = false
+    }
+
+    if (client[kRunning] === 0 && client[kPending] > 0 && socket[kSocketUsed]) {
+      if (socket[kIdleSocketValidation] === 0) {
+        scheduleIdleSocketValidation(client, socket)
+        socket[kParser].readMore()
+        if (socket.destroyed) {
+          return
+        }
+        return
+      }
+
+      if (socket[kIdleSocketValidation] === 1) {
+        socket[kParser].readMore()
+        if (socket.destroyed) {
+          return
+        }
+        return
+      }
+    }
+
+    if (client[kRunning] === 0) {
+      socket[kParser].readMore()
+      if (socket.destroyed) {
+        return
+      }
     }
 
     if (client[kSize] === 0) {
@@ -45613,8 +46828,16 @@ function writeH1 (client, request) {
     }
     body = bodyStream.stream
     contentLength = bodyStream.length
-  } else if (util.isBlobLike(body) && request.contentType == null && body.type) {
-    headers.push('content-type', body.type)
+  } else if (util.isBlobLike(body) && request.contentType == null) {
+    const contentType = body.type
+    if (contentType) {
+      const contentTypeValue = `${contentType}`
+      if (!util.isValidHeaderValue(contentTypeValue)) {
+        util.errorRequest(client, request, new InvalidArgumentError('invalid content-type header'))
+        return false
+      }
+      headers.push('content-type', contentTypeValue)
+    }
   }
 
   if (body && typeof body.read === 'function') {
@@ -45651,6 +46874,7 @@ function writeH1 (client, request) {
   }
 
   const socket = client[kSocket]
+  clearIdleSocketValidation(socket)
 
   const abort = (err) => {
     if (request.aborted || request.completed) {
@@ -47523,6 +48747,7 @@ class DispatcherBase extends Dispatcher {
 
   get webSocketOptions () {
     return {
+      maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
       maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
     }
   }
@@ -49099,6 +50324,28 @@ function calculateRetryAfterHeader (retryAfter) {
   return new Date(retryAfter).getTime() - current
 }
 
+function validatePartialResponseContentLength (headers, range, statusCode, retryCount) {
+  const contentLength = headers['content-length']
+  if (contentLength == null) {
+    return null
+  }
+
+  if (!Number.isFinite(range.start) || !Number.isFinite(range.end)) {
+    return null
+  }
+
+  const length = Number(contentLength)
+  const expectedLength = range.end - range.start + 1
+  if (!Number.isFinite(length) || length !== expectedLength) {
+    return new RequestRetryError('Content-Length mismatch', statusCode, {
+      headers,
+      data: { count: retryCount }
+    })
+  }
+
+  return null
+}
+
 class RetryHandler {
   constructor (opts, handlers) {
     const { retryOptions, ...dispatchOpts } = opts
@@ -49313,6 +50560,12 @@ class RetryHandler {
         return false
       }
 
+      const contentLengthError = validatePartialResponseContentLength(headers, contentRange, statusCode, this.retryCount)
+      if (contentLengthError != null) {
+        this.abort(contentLengthError)
+        return false
+      }
+
       const { start, size, end = size - 1 } = contentRange
 
       assert(this.start === start, 'content-range mismatch')
@@ -49334,6 +50587,12 @@ class RetryHandler {
             resume,
             statusMessage
           )
+        }
+
+        const contentLengthError = validatePartialResponseContentLength(headers, range, statusCode, this.retryCount)
+        if (contentLengthError != null) {
+          this.abort(contentLengthError)
+          return false
         }
 
         const { start, size, end = size - 1 } = range
@@ -53459,32 +54718,25 @@ function parseUnparsedAttributes (unparsedAttributes, cookieAttributeList = {}) 
     // If the attribute-name case-insensitively matches the string
     // "SameSite", the user agent MUST process the cookie-av as follows:
 
-    // 1. Let enforcement be "Default".
-    let enforcement = 'Default'
-
     const attributeValueLowercase = attributeValue.toLowerCase()
-    // 2. If cookie-av's attribute-value is a case-insensitive match for
-    //    "None", set enforcement to "None".
-    if (attributeValueLowercase.includes('none')) {
-      enforcement = 'None'
-    }
 
-    // 3. If cookie-av's attribute-value is a case-insensitive match for
-    //    "Strict", set enforcement to "Strict".
-    if (attributeValueLowercase.includes('strict')) {
-      enforcement = 'Strict'
+    // 1. If cookie-av's attribute-value is a case-insensitive match for
+    //    "None", append an attribute to the cookie-attribute-list with an
+    //    attribute-name of "SameSite" and an attribute-value of "None".
+    if (attributeValueLowercase === 'none') {
+      cookieAttributeList.sameSite = 'None'
+    } else if (attributeValueLowercase === 'strict') {
+      // 2. If cookie-av's attribute-value is a case-insensitive match for
+      //    "Strict", append an attribute to the cookie-attribute-list with
+      //    an attribute-name of "SameSite" and an attribute-value of
+      //    "Strict".
+      cookieAttributeList.sameSite = 'Strict'
+    } else if (attributeValueLowercase === 'lax') {
+      // 3. If cookie-av's attribute-value is a case-insensitive match for
+      //    "Lax", append an attribute to the cookie-attribute-list with an
+      //    attribute-name of "SameSite" and an attribute-value of "Lax".
+      cookieAttributeList.sameSite = 'Lax'
     }
-
-    // 4. If cookie-av's attribute-value is a case-insensitive match for
-    //    "Lax", set enforcement to "Lax".
-    if (attributeValueLowercase.includes('lax')) {
-      enforcement = 'Lax'
-    }
-
-    // 5. Append an attribute to the cookie-attribute-list with an
-    //    attribute-name of "SameSite" and an attribute-value of
-    //    enforcement.
-    cookieAttributeList.sameSite = enforcement
   } else {
     cookieAttributeList.unparsed ??= []
 
@@ -53614,7 +54866,7 @@ function validateCookiePath (path) {
 
     if (
       code < 0x20 || // exclude CTLs (0-31)
-      code === 0x7F || // DEL
+      code > 0x7E || // exclude DEL and non-ascii
       code === 0x3B // ;
     ) {
       throw new Error('Invalid cookie path')
@@ -53623,16 +54875,80 @@ function validateCookiePath (path) {
 }
 
 /**
- * I have no idea why these values aren't allowed to be honest,
- * but Deno tests these. - Khafra
+ * <let-dig> ::= <letter> | <digit>
+ *
+ * <letter> ::= any one of the 52 alphabetic characters A through Z in
+ * upper case and a through z in lower case
+ *
+ * <digit> ::= any one of the ten digits 0 through 9r
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc1034#section-3.5
+ * @param {number} code
+ */
+function isLetterOrDigit (code) {
+  return (
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x5A) || // A-Z
+    (code >= 0x61 && code <= 0x7A) // a-z
+  )
+}
+
+/**
+ * Validates a cookie domain against the "preferred name syntax".
+ *
+ * <domain>      ::= <subdomain> | " "
+ * <subdomain>   ::= <label> | <subdomain> "." <label>
+ * <label>       ::= <let-dig> [ [ <ldh-str> ] <let-dig> ]
+ * <ldh-str>     ::= <let-dig-hyp> | <let-dig-hyp> <ldh-str>
+ * <let-dig-hyp> ::= <let-dig> | "-"
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc1034#section-3.5
+ * @see https://www.rfc-editor.org/rfc/rfc1123#section-2.1
+ * @see https://www.rfc-editor.org/rfc/rfc1035#section-2.3.4
  * @param {string} domain
  */
 function validateCookieDomain (domain) {
-  if (
-    domain.startsWith('-') ||
-    domain.endsWith('.') ||
-    domain.endsWith('-')
-  ) {
+  // <domain> ::= <subdomain> | " "
+  if (domain === ' ') {
+    return
+  }
+
+  if (domain.length > 255) {
+    throw new Error('Invalid cookie domain')
+  }
+
+  let labelLength = 0
+
+  for (let i = 0; i < domain.length; ++i) {
+    const code = domain.charCodeAt(i)
+
+    if (code === 0x2E) {
+      if (labelLength === 0) {
+        throw new Error('Invalid cookie domain')
+      }
+
+      if (domain.charCodeAt(i - 1) === 0x2D) { // "-"
+        throw new Error('Invalid cookie domain')
+      }
+
+      labelLength = 0
+      continue
+    }
+
+    if (labelLength === 0 && !isLetterOrDigit(code)) {
+      throw new Error('Invalid cookie domain')
+    }
+
+    if (!isLetterOrDigit(code) && code !== 0x2D) { // "-"
+      throw new Error('Invalid cookie domain')
+    }
+
+    if (++labelLength > 63) {
+      throw new Error('Invalid cookie domain')
+    }
+  }
+
+  if (labelLength === 0 || domain.charCodeAt(domain.length - 1) === 0x2D) { // "-"
     throw new Error('Invalid cookie domain')
   }
 }
@@ -53775,7 +55091,13 @@ function stringify (cookie) {
 
     const [key, ...value] = part.split('=')
 
-    out.push(`${key.trim()}=${value.join('=')}`)
+    const trimmedKey = key.trim()
+    const joinedValue = value.join('=')
+
+    validateCookieName(trimmedKey)
+    validateCookieValue(joinedValue)
+
+    out.push(`${trimmedKey}=${joinedValue}`)
   }
 
   return out.join('; ')
@@ -66310,6 +67632,11 @@ const { closeWebSocketConnection } = __nccwpck_require__(6897)
 const { PerMessageDeflate } = __nccwpck_require__(9469)
 const { MessageSizeExceededError } = __nccwpck_require__(8707)
 
+function failWebsocketConnectionWithCode (ws, code, reason) {
+  closeWebSocketConnection(ws, code, reason, Buffer.byteLength(reason))
+  failWebsocketConnection(ws, reason)
+}
+
 // This code was influenced by ws released under the MIT license.
 // Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>
 // Copyright (c) 2013 Arnout Kazemier and contributors
@@ -66330,18 +67657,22 @@ class ByteParser extends Writable {
   #extensions
 
   /** @type {number} */
+  #maxFragments
+
+  /** @type {number} */
   #maxPayloadSize
 
   /**
    * @param {import('./websocket').WebSocket} ws
    * @param {Map<string, string>|null} extensions
-   * @param {{ maxPayloadSize?: number }} [options]
+   * @param {{ maxFragments?: number, maxPayloadSize?: number }} [options]
    */
   constructor (ws, extensions, options = {}) {
     super()
 
     this.ws = ws
     this.#extensions = extensions == null ? new Map() : extensions
+    this.#maxFragments = options.maxFragments ?? 0
     this.#maxPayloadSize = options.maxPayloadSize ?? 0
 
     if (this.#extensions.has('permessage-deflate')) {
@@ -66365,9 +67696,9 @@ class ByteParser extends Writable {
     if (
       this.#maxPayloadSize > 0 &&
       !isControlFrame(this.#info.opcode) &&
-      this.#info.payloadLength > this.#maxPayloadSize
+      this.#info.payloadLength + this.#fragmentsBytes > this.#maxPayloadSize
     ) {
-      failWebsocketConnection(this.ws, 'Payload size exceeds maximum allowed size')
+      failWebsocketConnectionWithCode(this.ws, 1009, 'Payload size exceeds maximum allowed size')
       return false
     }
 
@@ -66532,10 +67863,12 @@ class ByteParser extends Writable {
           this.#state = parserStates.INFO
         } else {
           if (!this.#info.compressed) {
-            this.writeFragments(body)
+            if (!this.writeFragments(body)) {
+              return
+            }
 
             if (this.#maxPayloadSize > 0 && this.#fragmentsBytes > this.#maxPayloadSize) {
-              failWebsocketConnection(this.ws, new MessageSizeExceededError().message)
+              failWebsocketConnectionWithCode(this.ws, 1009, new MessageSizeExceededError().message)
               return
             }
 
@@ -66554,14 +67887,17 @@ class ByteParser extends Writable {
               this.#info.fin,
               (error, data) => {
                 if (error) {
-                  failWebsocketConnection(this.ws, error.message)
+                  const code = error instanceof MessageSizeExceededError ? 1009 : 1007
+                  failWebsocketConnectionWithCode(this.ws, code, error.message)
                   return
                 }
 
-                this.writeFragments(data)
+                if (!this.writeFragments(data)) {
+                  return
+                }
 
                 if (this.#maxPayloadSize > 0 && this.#fragmentsBytes > this.#maxPayloadSize) {
-                  failWebsocketConnection(this.ws, new MessageSizeExceededError().message)
+                  failWebsocketConnectionWithCode(this.ws, 1009, new MessageSizeExceededError().message)
                   return
                 }
 
@@ -66631,8 +67967,17 @@ class ByteParser extends Writable {
   }
 
   writeFragments (fragment) {
+    if (
+      this.#maxFragments > 0 &&
+      this.#fragments.length === this.#maxFragments
+    ) {
+      failWebsocketConnectionWithCode(this.ws, 1008, 'Too many message fragments')
+      return false
+    }
+
     this.#fragmentsBytes += fragment.length
     this.#fragments.push(fragment)
+    return true
   }
 
   consumeFragments () {
@@ -67685,9 +69030,12 @@ class WebSocket extends EventTarget {
     // once this happens, the connection is open
     this[kResponse] = response
 
-    const maxPayloadSize = this[kController]?.dispatcher?.webSocketOptions?.maxPayloadSize
+    const webSocketOptions = this[kController]?.dispatcher?.webSocketOptions
+    const maxFragments = webSocketOptions?.maxFragments
+    const maxPayloadSize = webSocketOptions?.maxPayloadSize
 
     const parser = new ByteParser(this, parsedExtensions, {
+      maxFragments,
       maxPayloadSize
     })
     parser.on('drain', onParserDrain)
@@ -68757,7 +70105,9 @@ class PerMessageDeflate {
             (typeof opts.serverMaxWindowBits === 'number' &&
               opts.serverMaxWindowBits > params.server_max_window_bits))) ||
         (typeof opts.clientMaxWindowBits === 'number' &&
-          !params.client_max_window_bits)
+          (typeof params.client_max_window_bits === 'number'
+            ? opts.clientMaxWindowBits > params.client_max_window_bits
+            : !params.client_max_window_bits))
       ) {
         return false;
       }
@@ -69166,6 +70516,10 @@ class Receiver extends Writable {
    *     extensions
    * @param {Boolean} [options.isServer=false] Specifies whether to operate in
    *     client or server mode
+   * @param {Number} [options.maxBufferedChunks=0] The maximum number of
+   *     buffered data chunks
+   * @param {Number} [options.maxFragments=0] The maximum number of message
+   *     fragments
    * @param {Number} [options.maxPayload=0] The maximum allowed message length
    * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
    *     not to skip UTF-8 validation for text and close messages
@@ -69180,6 +70534,8 @@ class Receiver extends Writable {
     this._binaryType = options.binaryType || BINARY_TYPES[0];
     this._extensions = options.extensions || {};
     this._isServer = !!options.isServer;
+    this._maxBufferedChunks = options.maxBufferedChunks | 0;
+    this._maxFragments = options.maxFragments | 0;
     this._maxPayload = options.maxPayload | 0;
     this._skipUTF8Validation = !!options.skipUTF8Validation;
     this[kWebSocket] = undefined;
@@ -69197,6 +70553,7 @@ class Receiver extends Writable {
 
     this._totalPayloadLength = 0;
     this._messageLength = 0;
+    this._numFragments = 0;
     this._fragments = [];
 
     this._errored = false;
@@ -69214,6 +70571,22 @@ class Receiver extends Writable {
    */
   _write(chunk, encoding, cb) {
     if (this._opcode === 0x08 && this._state == GET_INFO) return cb();
+
+    if (
+      this._maxBufferedChunks > 0 &&
+      this._buffers.length >= this._maxBufferedChunks
+    ) {
+      cb(
+        this.createError(
+          RangeError,
+          'Too many buffered chunks',
+          false,
+          1008,
+          'WS_ERR_TOO_MANY_BUFFERED_PARTS'
+        )
+      );
+      return;
+    }
 
     this._bufferedBytes += chunk.length;
     this._buffers.push(chunk);
@@ -69604,6 +70977,19 @@ class Receiver extends Writable {
       return;
     }
 
+    if (this._maxFragments > 0 && ++this._numFragments > this._maxFragments) {
+      const error = this.createError(
+        RangeError,
+        'Too many message fragments',
+        false,
+        1008,
+        'WS_ERR_TOO_MANY_BUFFERED_PARTS'
+      );
+
+      cb(error);
+      return;
+    }
+
     if (this._compressed) {
       this._state = INFLATING;
       this.decompress(data, cb);
@@ -69676,6 +71062,7 @@ class Receiver extends Writable {
     this._totalPayloadLength = 0;
     this._messageLength = 0;
     this._fragmented = 0;
+    this._numFragments = 0;
     this._fragments = [];
 
     if (this._opcode === 2) {
@@ -69844,6 +71231,9 @@ module.exports = Receiver;
 
 const { Duplex } = __nccwpck_require__(2203);
 const { randomFillSync } = __nccwpck_require__(6982);
+const {
+  types: { isUint8Array }
+} = __nccwpck_require__(9023);
 
 const PerMessageDeflate = __nccwpck_require__(4376);
 const { EMPTY_BUFFER, kWebSocket, NOOP } = __nccwpck_require__(1791);
@@ -70040,8 +71430,10 @@ class Sender {
 
       if (typeof data === 'string') {
         buf.write(data, 2);
-      } else {
+      } else if (isUint8Array(data)) {
         buf.set(data, 2);
+      } else {
+        throw new TypeError('Second argument must be a string or a Uint8Array');
       }
     }
 
@@ -70892,6 +72284,10 @@ class WebSocketServer extends EventEmitter {
    *     called
    * @param {Function} [options.handleProtocols] A hook to handle protocols
    * @param {String} [options.host] The hostname where to bind the server
+   * @param {Number} [options.maxBufferedChunks=262144] The maximum number of
+   *     buffered data chunks
+   * @param {Number} [options.maxFragments=16384] The maximum number of message
+   *     fragments
    * @param {Number} [options.maxPayload=104857600] The maximum allowed message
    *     size
    * @param {Boolean} [options.noServer=false] Enable no server mode
@@ -70914,6 +72310,8 @@ class WebSocketServer extends EventEmitter {
     options = {
       allowSynchronousEvents: true,
       autoPong: true,
+      maxBufferedChunks: 256 * 1024,
+      maxFragments: 16 * 1024,
       maxPayload: 100 * 1024 * 1024,
       skipUTF8Validation: false,
       perMessageDeflate: false,
@@ -71273,6 +72671,8 @@ class WebSocketServer extends EventEmitter {
 
     ws.setSocket(socket, head, {
       allowSynchronousEvents: this.options.allowSynchronousEvents,
+      maxBufferedChunks: this.options.maxBufferedChunks,
+      maxFragments: this.options.maxFragments,
       maxPayload: this.options.maxPayload,
       skipUTF8Validation: this.options.skipUTF8Validation
     });
@@ -71612,6 +73012,10 @@ class WebSocket extends EventEmitter {
    *     multiple times in the same tick
    * @param {Function} [options.generateMask] The function used to generate the
    *     masking key
+   * @param {Number} [options.maxBufferedChunks=0] The maximum number of
+   *     buffered data chunks
+   * @param {Number} [options.maxFragments=0] The maximum number of message
+   *     fragments
    * @param {Number} [options.maxPayload=0] The maximum allowed message size
    * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
    *     not to skip UTF-8 validation for text and close messages
@@ -71623,6 +73027,8 @@ class WebSocket extends EventEmitter {
       binaryType: this.binaryType,
       extensions: this._extensions,
       isServer: this._isServer,
+      maxBufferedChunks: options.maxBufferedChunks,
+      maxFragments: options.maxFragments,
       maxPayload: options.maxPayload,
       skipUTF8Validation: options.skipUTF8Validation
     });
@@ -72051,6 +73457,10 @@ module.exports = WebSocket;
  *     masking key
  * @param {Number} [options.handshakeTimeout] Timeout in milliseconds for the
  *     handshake request
+ * @param {Number} [options.maxBufferedChunks=262144] The maximum number of
+ *     buffered data chunks
+ * @param {Number} [options.maxFragments=16384] The maximum number of message
+ *     fragments
  * @param {Number} [options.maxPayload=104857600] The maximum allowed message
  *     size
  * @param {Number} [options.maxRedirects=10] The maximum number of redirects
@@ -72071,6 +73481,8 @@ function initAsClient(websocket, address, protocols, options) {
     autoPong: true,
     closeTimeout: CLOSE_TIMEOUT,
     protocolVersion: protocolVersions[1],
+    maxBufferedChunks: 256 * 1024,
+    maxFragments: 16 * 1024,
     maxPayload: 100 * 1024 * 1024,
     skipUTF8Validation: false,
     perMessageDeflate: true,
@@ -72428,6 +73840,8 @@ function initAsClient(websocket, address, protocols, options) {
     websocket.setSocket(socket, head, {
       allowSynchronousEvents: opts.allowSynchronousEvents,
       generateMask: opts.generateMask,
+      maxBufferedChunks: opts.maxBufferedChunks,
+      maxFragments: opts.maxFragments,
       maxPayload: opts.maxPayload,
       skipUTF8Validation: opts.skipUTF8Validation
     });
@@ -72806,6 +74220,1357 @@ function socketOnError() {
 
 /***/ }),
 
+/***/ 4248:
+/***/ ((module) => {
+
+// Adapted from https://github.com/brianloveswords/buffer-crc32/blob/v0.2.13/index.js
+const CRC_TABLE = new Int32Array([
+  0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,
+  0x0edb8832, 0x79dcb8a4, 0xe0d5e91e, 0x97d2d988, 0x09b64c2b, 0x7eb17cbd, 0xe7b82d07, 0x90bf1d91,
+  0x1db71064, 0x6ab020f2, 0xf3b97148, 0x84be41de, 0x1adad47d, 0x6ddde4eb, 0xf4d4b551, 0x83d385c7,
+  0x136c9856, 0x646ba8c0, 0xfd62f97a, 0x8a65c9ec, 0x14015c4f, 0x63066cd9, 0xfa0f3d63, 0x8d080df5,
+  0x3b6e20c8, 0x4c69105e, 0xd56041e4, 0xa2677172, 0x3c03e4d1, 0x4b04d447, 0xd20d85fd, 0xa50ab56b,
+  0x35b5a8fa, 0x42b2986c, 0xdbbbc9d6, 0xacbcf940, 0x32d86ce3, 0x45df5c75, 0xdcd60dcf, 0xabd13d59,
+  0x26d930ac, 0x51de003a, 0xc8d75180, 0xbfd06116, 0x21b4f4b5, 0x56b3c423, 0xcfba9599, 0xb8bda50f,
+  0x2802b89e, 0x5f058808, 0xc60cd9b2, 0xb10be924, 0x2f6f7c87, 0x58684c11, 0xc1611dab, 0xb6662d3d,
+  0x76dc4190, 0x01db7106, 0x98d220bc, 0xefd5102a, 0x71b18589, 0x06b6b51f, 0x9fbfe4a5, 0xe8b8d433,
+  0x7807c9a2, 0x0f00f934, 0x9609a88e, 0xe10e9818, 0x7f6a0dbb, 0x086d3d2d, 0x91646c97, 0xe6635c01,
+  0x6b6b51f4, 0x1c6c6162, 0x856530d8, 0xf262004e, 0x6c0695ed, 0x1b01a57b, 0x8208f4c1, 0xf50fc457,
+  0x65b0d9c6, 0x12b7e950, 0x8bbeb8ea, 0xfcb9887c, 0x62dd1ddf, 0x15da2d49, 0x8cd37cf3, 0xfbd44c65,
+  0x4db26158, 0x3ab551ce, 0xa3bc0074, 0xd4bb30e2, 0x4adfa541, 0x3dd895d7, 0xa4d1c46d, 0xd3d6f4fb,
+  0x4369e96a, 0x346ed9fc, 0xad678846, 0xda60b8d0, 0x44042d73, 0x33031de5, 0xaa0a4c5f, 0xdd0d7cc9,
+  0x5005713c, 0x270241aa, 0xbe0b1010, 0xc90c2086, 0x5768b525, 0x206f85b3, 0xb966d409, 0xce61e49f,
+  0x5edef90e, 0x29d9c998, 0xb0d09822, 0xc7d7a8b4, 0x59b33d17, 0x2eb40d81, 0xb7bd5c3b, 0xc0ba6cad,
+  0xedb88320, 0x9abfb3b6, 0x03b6e20c, 0x74b1d29a, 0xead54739, 0x9dd277af, 0x04db2615, 0x73dc1683,
+  0xe3630b12, 0x94643b84, 0x0d6d6a3e, 0x7a6a5aa8, 0xe40ecf0b, 0x9309ff9d, 0x0a00ae27, 0x7d079eb1,
+  0xf00f9344, 0x8708a3d2, 0x1e01f268, 0x6906c2fe, 0xf762575d, 0x806567cb, 0x196c3671, 0x6e6b06e7,
+  0xfed41b76, 0x89d32be0, 0x10da7a5a, 0x67dd4acc, 0xf9b9df6f, 0x8ebeeff9, 0x17b7be43, 0x60b08ed5,
+  0xd6d6a3e8, 0xa1d1937e, 0x38d8c2c4, 0x4fdff252, 0xd1bb67f1, 0xa6bc5767, 0x3fb506dd, 0x48b2364b,
+  0xd80d2bda, 0xaf0a1b4c, 0x36034af6, 0x41047a60, 0xdf60efc3, 0xa867df55, 0x316e8eef, 0x4669be79,
+  0xcb61b38c, 0xbc66831a, 0x256fd2a0, 0x5268e236, 0xcc0c7795, 0xbb0b4703, 0x220216b9, 0x5505262f,
+  0xc5ba3bbe, 0xb2bd0b28, 0x2bb45a92, 0x5cb36a04, 0xc2d7ffa7, 0xb5d0cf31, 0x2cd99e8b, 0x5bdeae1d,
+  0x9b64c2b0, 0xec63f226, 0x756aa39c, 0x026d930a, 0x9c0906a9, 0xeb0e363f, 0x72076785, 0x05005713,
+  0x95bf4a82, 0xe2b87a14, 0x7bb12bae, 0x0cb61b38, 0x92d28e9b, 0xe5d5be0d, 0x7cdcefb7, 0x0bdbdf21,
+  0x86d3d2d4, 0xf1d4e242, 0x68ddb3f8, 0x1fda836e, 0x81be16cd, 0xf6b9265b, 0x6fb077e1, 0x18b74777,
+  0x88085ae6, 0xff0f6a70, 0x66063bca, 0x11010b5c, 0x8f659eff, 0xf862ae69, 0x616bffd3, 0x166ccf45,
+  0xa00ae278, 0xd70dd2ee, 0x4e048354, 0x3903b3c2, 0xa7672661, 0xd06016f7, 0x4969474d, 0x3e6e77db,
+  0xaed16a4a, 0xd9d65adc, 0x40df0b66, 0x37d83bf0, 0xa9bcae53, 0xdebb9ec5, 0x47b2cf7f, 0x30b5ffe9,
+  0xbdbdf21c, 0xcabac28a, 0x53b39330, 0x24b4a3a6, 0xbad03605, 0xcdd70693, 0x54de5729, 0x23d967bf,
+  0xb3667a2e, 0xc4614ab8, 0x5d681b02, 0x2a6f2b94, 0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d,
+]);
+
+function crc32(buf) {
+  let crc = -1;
+  for (let x of buf) {
+    crc = CRC_TABLE[(crc ^ x) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ -1) >>> 0;
+}
+
+module.exports = crc32;
+
+
+/***/ }),
+
+/***/ 3502:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+// This was adapted from https://github.com/andrewrk/node-fd-slicer by Andrew Kelley under the MIT License.
+var fs = __nccwpck_require__(9896);
+var util = __nccwpck_require__(9023);
+var stream = __nccwpck_require__(2203);
+var Readable = stream.Readable;
+var PassThrough = stream.PassThrough;
+var Pend = __nccwpck_require__(3313);
+var EventEmitter = (__nccwpck_require__(4434).EventEmitter);
+
+exports.BufferSlicer = BufferSlicer;
+exports.FdSlicer = FdSlicer;
+
+util.inherits(FdSlicer, EventEmitter);
+function FdSlicer(fd) {
+  EventEmitter.call(this);
+
+  this.fd = fd;
+  this.pend = new Pend();
+  this.pend.max = 1;
+  this.refCount = 0;
+}
+
+FdSlicer.prototype.read = function(buffer, offset, length, position, callback) {
+  var self = this;
+  self.pend.go(function(cb) {
+    fs.read(self.fd, buffer, offset, length, position, function(err, bytesRead, buffer) {
+      cb();
+      callback(err, bytesRead, buffer);
+    });
+  });
+};
+
+FdSlicer.prototype.createReadStream = function(options) {
+  return new ReadStream(this, options);
+};
+
+FdSlicer.prototype.ref = function() {
+  this.refCount += 1;
+};
+
+FdSlicer.prototype.unref = function() {
+  var self = this;
+  self.refCount -= 1;
+  if (self.refCount < 0) throw new Error("invalid unref");
+  if (self.refCount > 0) return;
+
+  fs.close(self.fd, onCloseDone);
+
+  function onCloseDone(err) {
+    if (err) {
+      self.emit('error', err);
+    } else {
+      self.emit('close');
+    }
+  }
+};
+
+util.inherits(ReadStream, Readable);
+function ReadStream(context, options) {
+  options = options || {};
+  Readable.call(this, options);
+
+  this.context = context;
+  this.context.ref();
+
+  this.start = options.start || 0;
+  this.endOffset = options.end;
+  this.pos = this.start;
+}
+
+ReadStream.prototype._read = function(n) {
+  var self = this;
+
+  var toRead = Math.min(self._readableState.highWaterMark, n);
+  if (self.endOffset != null) {
+    toRead = Math.min(toRead, self.endOffset - self.pos);
+  }
+  if (toRead <= 0) {
+    self.push(null);
+    this._cleanup();
+    return;
+  }
+  self.context.pend.go(function(cb) {
+    var buffer = Buffer.allocUnsafe(toRead);
+    fs.read(self.context.fd, buffer, 0, toRead, self.pos, function(err, bytesRead) {
+      if (err) {
+        self.destroy(err);
+      } else if (bytesRead === 0) {
+        self.push(null);
+        self._cleanup();
+      } else {
+        self.pos += bytesRead;
+        self.push(buffer.slice(0, bytesRead));
+      }
+      cb();
+    });
+  });
+};
+
+ReadStream.prototype._destroy = function(err, cb) {
+  // Node 14+ calls this automatically at EOF.
+  this._cleanup();
+  cb(err);
+};
+
+ReadStream.prototype._cleanup = function() {
+  if (this.context != null) {
+    this.context.unref();
+    this.context = null;
+  }
+};
+
+util.inherits(BufferSlicer, EventEmitter);
+function BufferSlicer(buffer) {
+  EventEmitter.call(this);
+
+  this.refCount = 0;
+  this.buffer = buffer;
+}
+
+BufferSlicer.prototype.read = function(buffer, offset, length, position, callback) {
+  if (!(0 <= offset && offset <= buffer.length)) throw new RangeError("offset outside buffer: 0 <= " + offset + " <= " + buffer.length);
+  if (position < 0) throw new RangeError("position is negative: " + position);
+  if (offset + length > buffer.length) {
+    // The caller's buffer can't hold all the bytes they're trying to read.
+    // Clamp the length instead of giving an error.
+    // The callback will be informed of fewer than expected bytes written.
+    length = buffer.length - offset;
+  }
+  if (position + length > this.buffer.length) {
+    // Clamp any attempt to read past the end of the source buffer.
+    length = this.buffer.length - position;
+  }
+  if (length <= 0) {
+    // After any clamping, we're fully out of bounds or otherwise have nothing to do.
+    // This isn't an error; it's just zero bytes written.
+    setImmediate(function() {
+      callback(null, 0);
+    });
+    return;
+  }
+  this.buffer.copy(buffer, offset, position, position + length);
+  setImmediate(function() {
+    callback(null, length);
+  });
+};
+
+BufferSlicer.prototype.createReadStream = function(options) {
+  options = options || {};
+  var readStream = new PassThrough(options);
+  readStream.start = options.start || 0;
+  readStream.endOffset = options.end;
+  // by the time this function returns, we'll be done.
+  readStream.pos = readStream.endOffset || this.buffer.length;
+
+  var entireSlice = this.buffer.slice(readStream.start, readStream.pos);
+  // Cut the buffer into smaller slices for better memory usage when streaming into a zlib inflate stream.
+  // See https://github.com/thejoshwolfe/yauzl/issues/87
+  var maxChunkSize = 0x10000;
+  var offset = 0;
+  while (true) {
+    var nextOffset = offset + maxChunkSize;
+    if (nextOffset >= entireSlice.length) {
+      // last chunk
+      if (offset < entireSlice.length) {
+        readStream.write(entireSlice.slice(offset, entireSlice.length));
+      }
+      break;
+    }
+    readStream.write(entireSlice.slice(offset, nextOffset));
+    offset = nextOffset;
+  }
+
+  readStream.end();
+  return readStream;
+};
+
+BufferSlicer.prototype.ref = function() {
+  this.refCount += 1;
+};
+
+BufferSlicer.prototype.unref = function() {
+  this.refCount -= 1;
+
+  if (this.refCount < 0) {
+    throw new Error("invalid unref");
+  }
+};
+
+
+/***/ }),
+
+/***/ 663:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+var __webpack_unused_export__;
+var fs = __nccwpck_require__(9896);
+var zlib = __nccwpck_require__(3106);
+var fd_slicer = __nccwpck_require__(3502);
+var util = __nccwpck_require__(9023);
+var EventEmitter = (__nccwpck_require__(4434).EventEmitter);
+var Transform = (__nccwpck_require__(2203).Transform);
+var PassThrough = (__nccwpck_require__(2203).PassThrough);
+var Writable = (__nccwpck_require__(2203).Writable);
+
+// Node 20 added zlib.crc32.
+const crc32 = typeof zlib.crc32 === "function" ? zlib.crc32 : __nccwpck_require__(4248);
+
+__webpack_unused_export__ = open;
+__webpack_unused_export__ = fromFd;
+__webpack_unused_export__ = fromBuffer;
+__webpack_unused_export__ = fromRandomAccessReader;
+__webpack_unused_export__ = openPromise;
+__webpack_unused_export__ = fromFdPromise;
+__webpack_unused_export__ = fromBufferPromise;
+__webpack_unused_export__ = fromRandomAccessReaderPromise;
+
+__webpack_unused_export__ = dosDateTimeToDate;
+__webpack_unused_export__ = getFileNameLowLevel;
+__webpack_unused_export__ = validateFileName;
+__webpack_unused_export__ = parseExtraFields;
+__webpack_unused_export__ = ZipFile;
+__webpack_unused_export__ = Entry;
+__webpack_unused_export__ = LocalFileHeader;
+__webpack_unused_export__ = RandomAccessReader;
+
+function openPromise(path, options) {
+  return new Promise((resolve, reject) => {
+    open(path, {...options, lazyEntries: true}, function(err, zipfile) {
+      if (err) return reject(err);
+      resolve(zipfile);
+    });
+  });
+}
+function fromFdPromise(fd, options) {
+  return new Promise((resolve, reject) => {
+    fromFd(fd, {...options, lazyEntries: true}, function(err, zipfile) {
+      if (err) return reject(err);
+      resolve(zipfile);
+    });
+  });
+}
+function fromBufferPromise(buffer, options) {
+  return new Promise((resolve, reject) => {
+    fromBuffer(buffer, {...options, lazyEntries: true}, function(err, zipfile) {
+      if (err) return reject(err);
+      resolve(zipfile);
+    });
+  });
+}
+function fromRandomAccessReaderPromise(reader, totalSize, options) {
+  return new Promise((resolve, reject) => {
+    fromRandomAccessReader(reader, totalSize, {...options, lazyEntries: true}, function(err, zipfile) {
+      if (err) return reject(err);
+      resolve(zipfile);
+    });
+  });
+}
+
+function open(path, options, callback) {
+  if (typeof options === "function") {
+    callback = options;
+    options = null;
+  }
+  if (options == null) options = {};
+  if (options.autoClose == null) options.autoClose = true;
+  if (options.lazyEntries == null) options.lazyEntries = false;
+  if (options.decodeStrings == null) options.decodeStrings = true;
+  if (options.validateEntrySizes == null) options.validateEntrySizes = true;
+  if (options.strictFileNames == null) options.strictFileNames = false;
+  if (callback == null) callback = defaultCallback;
+  fs.open(path, "r", function(err, fd) {
+    if (err) return callback(err);
+    fromFd(fd, options, function(err, zipfile) {
+      if (err) fs.close(fd, defaultCallback);
+      callback(err, zipfile);
+    });
+  });
+}
+
+function fromFd(fd, options, callback) {
+  if (typeof options === "function") {
+    callback = options;
+    options = null;
+  }
+  if (options == null) options = {};
+  if (options.autoClose == null) options.autoClose = false;
+  if (options.lazyEntries == null) options.lazyEntries = false;
+  if (options.decodeStrings == null) options.decodeStrings = true;
+  if (options.validateEntrySizes == null) options.validateEntrySizes = true;
+  if (options.strictFileNames == null) options.strictFileNames = false;
+  if (callback == null) callback = defaultCallback;
+  fs.fstat(fd, function(err, stats) {
+    if (err) return callback(err);
+    var reader = new fd_slicer.FdSlicer(fd);
+    fromRandomAccessReader(reader, stats.size, options, callback);
+  });
+}
+
+function fromBuffer(buffer, options, callback) {
+  if (typeof options === "function") {
+    callback = options;
+    options = null;
+  }
+  if (options == null) options = {};
+  options.autoClose = false;
+  if (options.lazyEntries == null) options.lazyEntries = false;
+  if (options.decodeStrings == null) options.decodeStrings = true;
+  if (options.validateEntrySizes == null) options.validateEntrySizes = true;
+  if (options.strictFileNames == null) options.strictFileNames = false;
+  var reader = new fd_slicer.BufferSlicer(buffer);
+  fromRandomAccessReader(reader, buffer.length, options, callback);
+}
+
+function fromRandomAccessReader(reader, totalSize, options, callback) {
+  if (typeof options === "function") {
+    callback = options;
+    options = null;
+  }
+  if (options == null) options = {};
+  if (options.autoClose == null) options.autoClose = true;
+  if (options.lazyEntries == null) options.lazyEntries = false;
+  if (options.decodeStrings == null) options.decodeStrings = true;
+  var decodeStrings = !!options.decodeStrings;
+  if (options.validateEntrySizes == null) options.validateEntrySizes = true;
+  if (options.strictFileNames == null) options.strictFileNames = false;
+  if (callback == null) callback = defaultCallback;
+  if (typeof totalSize !== "number") throw new Error("expected totalSize parameter to be a number");
+  if (totalSize > Number.MAX_SAFE_INTEGER) {
+    throw new Error("zip file too large. only file sizes up to 2^52 are supported due to JavaScript's Number type being an IEEE 754 double.");
+  }
+
+  // the matching unref() call is in zipfile.close()
+  reader.ref();
+
+  // eocdr means End of Central Directory Record.
+  // search backwards for the eocdr signature.
+  // the last field of the eocdr is a variable-length comment.
+  // the comment size is encoded in a 2-byte field in the eocdr, which we can't find without trudging backwards through the comment to find it.
+  // as a consequence of this design decision, it's possible to have ambiguous zip file metadata if a coherent eocdr was in the comment.
+  // we search backwards for a eocdr signature, and hope that whoever made the zip file was smart enough to forbid the eocdr signature in the comment.
+  var eocdrWithoutCommentSize = 22;
+  var zip64EocdlSize = 20; // Zip64 end of central directory locator
+  var maxCommentSize = 0xffff; // 2-byte size
+  var bufferSize = Math.min(zip64EocdlSize + eocdrWithoutCommentSize + maxCommentSize, totalSize);
+  var buffer = newBuffer(bufferSize);
+  var bufferReadStart = totalSize - buffer.length;
+  readAndAssertNoEof(reader, buffer, 0, bufferSize, bufferReadStart, function(err) {
+    if (err) return callback(err);
+    for (var i = bufferSize - eocdrWithoutCommentSize; i >= 0; i -= 1) {
+      if (buffer.readUInt32LE(i) !== 0x06054b50) continue;
+      // found eocdr
+      var eocdrBuffer = buffer.subarray(i);
+
+      // 0 - End of central directory signature = 0x06054b50
+      // 4 - Number of this disk
+      var diskNumber = eocdrBuffer.readUInt16LE(4);
+      // 6 - Disk where central directory starts
+      // 8 - Number of central directory records on this disk
+      // 10 - Total number of central directory records
+      var entryCount = eocdrBuffer.readUInt16LE(10);
+      // 12 - Size of central directory (bytes)
+      // 16 - Offset of start of central directory, relative to start of archive
+      var centralDirectoryOffset = eocdrBuffer.readUInt32LE(16);
+      // 20 - Comment length
+      var commentLength = eocdrBuffer.readUInt16LE(20);
+      var expectedCommentLength = eocdrBuffer.length - eocdrWithoutCommentSize;
+      if (commentLength !== expectedCommentLength) {
+        return callback(new Error("Invalid comment length. Expected: " + expectedCommentLength + ". Found: " + commentLength + ". Are there extra bytes at the end of the file? Or is the end of central dir signature `PK☺☻` in the comment?"));
+      }
+      // 22 - Comment
+      // the encoding is always cp437.
+      var comment = decodeStrings ? decodeBuffer(eocdrBuffer.subarray(22), false)
+                                  : eocdrBuffer.subarray(22);
+
+      // Look for a Zip64 end of central directory locator
+      if (i - zip64EocdlSize >= 0 && buffer.readUInt32LE(i - zip64EocdlSize) === 0x07064b50) {
+        // ZIP64 format
+        var zip64EocdlBuffer = buffer.subarray(i - zip64EocdlSize, i - zip64EocdlSize + zip64EocdlSize);
+        // 0 - zip64 end of central dir locator signature = 0x07064b50
+        // 4 - number of the disk with the start of the zip64 end of central directory
+        // 8 - relative offset of the zip64 end of central directory record
+        var zip64EocdrOffset = readUInt64LE(zip64EocdlBuffer, 8);
+        // 16 - total number of disks
+
+        // ZIP64 end of central directory record
+        var zip64EocdrBuffer = newBuffer(56);
+        return readAndAssertNoEof(reader, zip64EocdrBuffer, 0, zip64EocdrBuffer.length, zip64EocdrOffset, function(err) {
+          if (err) return callback(err);
+
+          // 0 - zip64 end of central dir signature                           4 bytes  (0x06064b50)
+          if (zip64EocdrBuffer.readUInt32LE(0) !== 0x06064b50) {
+            return callback(new Error("invalid zip64 end of central directory record signature"));
+          }
+          // 4 - size of zip64 end of central directory record                8 bytes
+          // 12 - version made by                                             2 bytes
+          // 14 - version needed to extract                                   2 bytes
+          // 16 - number of this disk                                         4 bytes
+          diskNumber = zip64EocdrBuffer.readUInt32LE(16);
+          if (diskNumber !== 0) {
+            // Check this only after zip64 overrides. See #118.
+            return callback(new Error("multi-disk zip files are not supported: found disk number: " + diskNumber));
+          }
+          // 20 - number of the disk with the start of the central directory  4 bytes
+          // 24 - total number of entries in the central directory on this disk         8 bytes
+          // 32 - total number of entries in the central directory            8 bytes
+          entryCount = readUInt64LE(zip64EocdrBuffer, 32);
+          // 40 - size of the central directory                               8 bytes
+          // 48 - offset of start of central directory with respect to the starting disk number     8 bytes
+          centralDirectoryOffset = readUInt64LE(zip64EocdrBuffer, 48);
+          // 56 - zip64 extensible data sector                                (variable size)
+          return callback(null, new ZipFile(reader, centralDirectoryOffset, totalSize, entryCount, comment, options.autoClose, options.lazyEntries, decodeStrings, options.validateEntrySizes, options.strictFileNames));
+        });
+      }
+
+      // Not ZIP64 format
+      if (diskNumber !== 0) {
+        return callback(new Error("multi-disk zip files are not supported: found disk number: " + diskNumber));
+      }
+      return callback(null, new ZipFile(reader, centralDirectoryOffset, totalSize, entryCount, comment, options.autoClose, options.lazyEntries, decodeStrings, options.validateEntrySizes, options.strictFileNames));
+
+    }
+
+    // Not a zip file.
+    callback(new Error("End of central directory record signature not found. Either not a zip file, or file is truncated."));
+  });
+}
+
+util.inherits(ZipFile, EventEmitter);
+function ZipFile(reader, centralDirectoryOffset, fileSize, entryCount, comment, autoClose, lazyEntries, decodeStrings, validateEntrySizes, strictFileNames) {
+  var self = this;
+  EventEmitter.call(self);
+  self.reader = reader;
+  // forward close events
+  self.reader.on("error", function(err) {
+    // error closing the fd
+    emitError(self, err);
+  });
+  self.reader.once("close", function() {
+    self.emit("close");
+  });
+  self.readEntryCursor = centralDirectoryOffset;
+  self.fileSize = fileSize;
+  self.entryCount = entryCount;
+  self.comment = comment;
+  self.entriesRead = 0;
+  self.autoClose = !!autoClose;
+  self.lazyEntries = !!lazyEntries;
+  self.decodeStrings = !!decodeStrings;
+  self.validateEntrySizes = !!validateEntrySizes;
+  self.strictFileNames = !!strictFileNames;
+  self.isOpen = true;
+  self.emittedError = false;
+  self.hasEachEntryBeenCalled = false;
+
+  if (!self.lazyEntries) self._readEntry();
+}
+ZipFile.prototype.close = function() {
+  if (!this.isOpen) return;
+  this.isOpen = false;
+  this.reader.unref();
+};
+
+function emitErrorAndAutoClose(self, err) {
+  if (self.autoClose) self.close();
+  emitError(self, err);
+}
+function emitError(self, err) {
+  if (self.emittedError) return;
+  self.emittedError = true;
+  self.emit("error", err);
+}
+
+ZipFile.prototype.readEntry = function() {
+  if (!this.lazyEntries) throw new Error("readEntry() called without lazyEntries:true");
+  this._readEntry();
+};
+ZipFile.prototype._readEntry = function() {
+  var self = this;
+  if (self.entryCount === self.entriesRead) {
+    // done with metadata
+    setImmediate(function() {
+      if (self.autoClose) self.close();
+      if (self.emittedError) return;
+      self.emit("end");
+    });
+    return;
+  }
+  if (self.emittedError) return;
+  var buffer = newBuffer(46);
+  readAndAssertNoEof(self.reader, buffer, 0, buffer.length, self.readEntryCursor, function(err) {
+    if (err) return emitErrorAndAutoClose(self, err);
+    if (self.emittedError) return;
+    var entry = new Entry();
+    // 0 - Central directory file header signature
+    var signature = buffer.readUInt32LE(0);
+    if (signature !== 0x02014b50) return emitErrorAndAutoClose(self, new Error("invalid central directory file header signature: 0x" + signature.toString(16)));
+    // 4 - Version made by
+    entry.versionMadeBy = buffer.readUInt16LE(4);
+    // 6 - Version needed to extract (minimum)
+    entry.versionNeededToExtract = buffer.readUInt16LE(6);
+    // 8 - General purpose bit flag
+    entry.generalPurposeBitFlag = buffer.readUInt16LE(8);
+    // 10 - Compression method
+    entry.compressionMethod = buffer.readUInt16LE(10);
+    // 12 - File last modification time
+    entry.lastModFileTime = buffer.readUInt16LE(12);
+    // 14 - File last modification date
+    entry.lastModFileDate = buffer.readUInt16LE(14);
+    // 16 - CRC-32
+    entry.crc32 = buffer.readUInt32LE(16);
+    // 20 - Compressed size
+    entry.compressedSize = buffer.readUInt32LE(20);
+    // 24 - Uncompressed size
+    entry.uncompressedSize = buffer.readUInt32LE(24);
+    // 28 - File name length (n)
+    entry.fileNameLength = buffer.readUInt16LE(28);
+    // 30 - Extra field length (m)
+    entry.extraFieldLength = buffer.readUInt16LE(30);
+    // 32 - File comment length (k)
+    entry.fileCommentLength = buffer.readUInt16LE(32);
+    // 34 - Disk number where file starts
+    // 36 - Internal file attributes
+    entry.internalFileAttributes = buffer.readUInt16LE(36);
+    // 38 - External file attributes
+    entry.externalFileAttributes = buffer.readUInt32LE(38);
+    // 42 - Relative offset of local file header
+    entry.relativeOffsetOfLocalHeader = buffer.readUInt32LE(42);
+
+    if (entry.generalPurposeBitFlag & 0x40) return emitErrorAndAutoClose(self, new Error("strong encryption is not supported"));
+
+    self.readEntryCursor += 46;
+
+    buffer = newBuffer(entry.fileNameLength + entry.extraFieldLength + entry.fileCommentLength);
+    readAndAssertNoEof(self.reader, buffer, 0, buffer.length, self.readEntryCursor, function(err) {
+      if (err) return emitErrorAndAutoClose(self, err);
+      if (self.emittedError) return;
+      // 46 - File name
+      entry.fileNameRaw = buffer.subarray(0, entry.fileNameLength);
+      // 46+n - Extra field
+      var fileCommentStart = entry.fileNameLength + entry.extraFieldLength;
+      entry.extraFieldRaw = buffer.subarray(entry.fileNameLength, fileCommentStart);
+      // 46+n+m - File comment
+      entry.fileCommentRaw = buffer.subarray(fileCommentStart, fileCommentStart + entry.fileCommentLength);
+
+      // Parse the extra fields, which we need for processing other fields.
+      try {
+        entry.extraFields = parseExtraFields(entry.extraFieldRaw);
+      } catch (err) {
+        return emitErrorAndAutoClose(self, err);
+      }
+
+      // Interpret strings according to bit flags, extra fields, and options.
+      if (self.decodeStrings) {
+        var isUtf8 = (entry.generalPurposeBitFlag & 0x800) !== 0;
+        entry.fileComment = decodeBuffer(entry.fileCommentRaw, isUtf8);
+        entry.fileName = getFileNameLowLevel(entry.generalPurposeBitFlag, entry.fileNameRaw, entry.extraFields, self.strictFileNames);
+        var errorMessage = validateFileName(entry.fileName);
+        if (errorMessage != null) return emitErrorAndAutoClose(self, new Error(errorMessage));
+      } else {
+        entry.fileComment = entry.fileCommentRaw;
+        entry.fileName = entry.fileNameRaw;
+      }
+      // Maintain API compatibility. See https://github.com/thejoshwolfe/yauzl/issues/47
+      entry.comment = entry.fileComment;
+
+      self.readEntryCursor += buffer.length;
+      self.entriesRead += 1;
+
+      // Check for the Zip64 Extended Information Extra Field.
+      for (var i = 0; i < entry.extraFields.length; i++) {
+        var extraField = entry.extraFields[i];
+        if (extraField.id !== 0x0001) continue;
+        // Found it.
+
+        var zip64EiefBuffer = extraField.data;
+        var index = 0;
+        // 0 - Original Size          8 bytes
+        if (entry.uncompressedSize === 0xffffffff) {
+          if (index + 8 > zip64EiefBuffer.length) {
+            return emitErrorAndAutoClose(self, new Error("zip64 extended information extra field does not include uncompressed size"));
+          }
+          entry.uncompressedSize = readUInt64LE(zip64EiefBuffer, index);
+          index += 8;
+        }
+        // 8 - Compressed Size        8 bytes
+        if (entry.compressedSize === 0xffffffff) {
+          if (index + 8 > zip64EiefBuffer.length) {
+            return emitErrorAndAutoClose(self, new Error("zip64 extended information extra field does not include compressed size"));
+          }
+          entry.compressedSize = readUInt64LE(zip64EiefBuffer, index);
+          index += 8;
+        }
+        // 16 - Relative Header Offset 8 bytes
+        if (entry.relativeOffsetOfLocalHeader === 0xffffffff) {
+          if (index + 8 > zip64EiefBuffer.length) {
+            return emitErrorAndAutoClose(self, new Error("zip64 extended information extra field does not include relative header offset"));
+          }
+          entry.relativeOffsetOfLocalHeader = readUInt64LE(zip64EiefBuffer, index);
+          index += 8;
+        }
+        // 24 - Disk Start Number      4 bytes
+
+        break;
+      }
+
+      // validate file size
+      if (self.validateEntrySizes && entry.compressionMethod === 0) {
+        var expectedCompressedSize = entry.uncompressedSize;
+        if (entry.isEncrypted()) {
+          // traditional encryption prefixes the file data with a header
+          expectedCompressedSize += 12;
+        }
+        if (entry.compressedSize !== expectedCompressedSize) {
+          var msg = "compressed/uncompressed size mismatch for stored file: " + entry.compressedSize + " != " + entry.uncompressedSize;
+          return emitErrorAndAutoClose(self, new Error(msg));
+        }
+      }
+
+      self.emit("entry", entry);
+
+      if (!self.lazyEntries) self._readEntry();
+    });
+  });
+};
+
+ZipFile.prototype.eachEntry = function() {
+  const self = this;
+  if (!self.lazyEntries) throw new Error("eachEntry() requires lazyEntries: true");
+  if (self.hasEachEntryBeenCalled) throw new Error("eachEntry() must only be called once per ZipFile");
+  self.hasEachEntryBeenCalled = true;
+
+  let pendingResolveReject = null;
+  self.on("entry", onEntry);
+  self.on("end", onEnd);
+  self.on("error", onError);
+  function cleanup() {
+    self.removeListener("entry", onEntry);
+    self.removeListener("end", onEnd);
+    self.removeListener("error", onError);
+    if (self.autoClose) self.close();
+  }
+
+  function onEntry(entry) {
+    let {resolve} = pendingResolveReject;
+    pendingResolveReject = null;
+    resolve({value: entry});
+  }
+  function onEnd() {
+    let {resolve} = pendingResolveReject;
+    pendingResolveReject = null;
+    cleanup();
+    resolve({done: true});
+  }
+  function onError(err) {
+    let {reject} = pendingResolveReject;
+    pendingResolveReject = null;
+    cleanup();
+    reject(err);
+  }
+
+  return {
+    [Symbol.asyncIterator]() {
+      // Called once by `for await...of`.
+      return this;
+    },
+    next() {
+      // Called on each iteration in a `for await...of`.
+      const promise = new Promise((resolve, reject) => {
+        if (pendingResolveReject != null) throw new Error("next() called before previous Promise was resolved.");
+        pendingResolveReject = {resolve, reject};
+      });
+      self.readEntry();
+      return promise;
+    },
+    return(value) {
+      // Called when breaking, returning, throwing out of a `for await...of`.
+      cleanup();
+      return Promise.resolve({done: true, value});
+    },
+    throw(value) {
+      // Almost never called. Something about `yield*` maybe?
+      cleanup();
+      return Promise.reject(value);
+    },
+  };
+};
+
+ZipFile.prototype.openReadStream = function(entry, options, callback) {
+  var self = this;
+  // parameter validation
+  var relativeStart = 0;
+  var relativeEnd = entry.compressedSize;
+  if (callback == null) {
+    callback = options;
+    options = null;
+  }
+  if (options == null) {
+    options = {};
+  } else {
+    if (options.decodeFileData === false) {
+      // new, simple option
+      if (options.decrypt != null) {
+        throw new Error("cannot use options.decrypt when options.decodeFileData === false");
+      }
+      if (options.decompress != null) {
+        throw new Error("cannot use options.decompress when options.decodeFileData === false");
+      }
+      // start and end are allowed
+    } else {
+      // old, complicated options
+      if (options.decrypt != null) {
+        if (!entry.isEncrypted()) {
+          throw new Error("options.decrypt can only be specified for encrypted entries. See also option decodeFileData.");
+        }
+        if (options.decrypt !== false) throw new Error("invalid options.decrypt value: " + options.decrypt);
+        if (entry.isCompressed()) {
+          if (options.decompress !== false) throw new Error("entry is encrypted and compressed, and options.decompress !== false. See also option decodeFileData.");
+        }
+      }
+      if (options.decompress != null) {
+        if (!entry.isCompressed()) {
+          throw new Error("options.decompress can only be specified for compressed entries. See also option decodeFileData.");
+        }
+        if (!(options.decompress === false || options.decompress === true)) {
+          throw new Error("invalid options.decompress value: " + options.decompress);
+        }
+        decompress = options.decompress;
+      }
+    }
+    if (options.start != null) {
+      relativeStart = options.start;
+      if (relativeStart < 0) throw new Error("options.start < 0");
+      if (relativeStart > entry.compressedSize) throw new Error("options.start > entry.compressedSize");
+    }
+    if (options.end != null) {
+      relativeEnd = options.end;
+      if (relativeEnd < 0) throw new Error("options.end < 0");
+      if (relativeEnd > entry.compressedSize) throw new Error("options.end > entry.compressedSize");
+      if (relativeEnd < relativeStart) throw new Error("options.end < options.start");
+    }
+  }
+  var rawMode = (
+    options.decodeFileData === false || // Explicitly requested raw.
+    (
+      (entry.compressionMethod === 0 || // Naturally without compression.
+        (entry.compressionMethod === 8 && options.decompress === false) // Deprecated compression bypass option.
+      ) &&
+      (!entry.isEncrypted() || // Naturally without encryption.
+        options.decrypt === false // Deprecated encryption bypass option.
+      )
+    )
+  );
+  if (options.start != null || options.end != null) {
+    // Ensure slicing deals with raw data.
+    if (!rawMode) throw new Error("start/end range require options.decodeFileData === false for non-trivial encoded entries.");
+  }
+
+  // any further errors can either be caused by the zipfile,
+  // or were introduced in a minor version of yauzl,
+  // so should be passed to the client rather than thrown.
+  if (!self.isOpen) return callback(new Error("closed"));
+  if (entry.isEncrypted() && !rawMode) {
+    if (options.decrypt !== false) return callback(new Error("entry is encrypted, and options.decodeFileData !== false"));
+  }
+  var decompress;
+  if (rawMode) {
+    decompress = false;
+  } else if (entry.compressionMethod === 8) {
+    // 8 - The file is Deflated
+    decompress = options.decodeFileData !== true;
+  } else {
+    return callback(new Error("unsupported compression method: " + entry.compressionMethod));
+  }
+
+  self.readLocalFileHeader(entry, {minimal: true}, function(err, localFileHeader) {
+    if (err) return callback(err);
+    self.openReadStreamLowLevel(
+      localFileHeader.fileDataStart, entry.compressedSize,
+      relativeStart, relativeEnd,
+      decompress, entry.uncompressedSize,
+      callback);
+  });
+};
+
+ZipFile.prototype.openReadStreamLowLevel = function(fileDataStart, compressedSize, relativeStart, relativeEnd, decompress, uncompressedSize, callback) {
+  var self = this;
+
+  var fileDataEnd = fileDataStart + compressedSize;
+  var readStream = self.reader.createReadStream({
+    start: fileDataStart + relativeStart,
+    end: fileDataStart + relativeEnd,
+  });
+  var endpointStream = readStream;
+  if (decompress) {
+    var destroyed = false;
+    var inflateFilter = zlib.createInflateRaw();
+    readStream.on("error", function(err) {
+      // setImmediate here because errors can be emitted during the first call to pipe()
+      setImmediate(function() {
+        if (!destroyed) inflateFilter.emit("error", err);
+      });
+    });
+    readStream.pipe(inflateFilter);
+
+    if (self.validateEntrySizes) {
+      endpointStream = new AssertByteCountStream(uncompressedSize);
+      inflateFilter.on("error", function(err) {
+        // forward zlib errors to the client-visible stream
+        setImmediate(function() {
+          if (!destroyed) endpointStream.emit("error", err);
+        });
+      });
+      inflateFilter.pipe(endpointStream);
+    } else {
+      // the zlib filter is the client-visible stream
+      endpointStream = inflateFilter;
+    }
+    // this is part of yauzl's API, so implement this function on the client-visible stream
+    installDestroyFn(endpointStream, function() {
+      destroyed = true;
+      if (inflateFilter !== endpointStream) inflateFilter.unpipe(endpointStream);
+      readStream.unpipe(inflateFilter);
+      // TODO: the inflateFilter may cause a memory leak. see Issue #27.
+      readStream.destroy();
+    });
+  }
+  callback(null, endpointStream);
+};
+
+ZipFile.prototype.readLocalFileHeader = function(entry, options, callback) {
+  var self = this;
+  if (callback == null) {
+    callback = options;
+    options = null;
+  }
+  if (options == null) options = {};
+
+  self.reader.ref();
+  var buffer = newBuffer(30);
+  readAndAssertNoEof(self.reader, buffer, 0, buffer.length, entry.relativeOffsetOfLocalHeader, function(err) {
+    try {
+      if (err) return callback(err);
+      // 0 - Local file header signature = 0x04034b50
+      var signature = buffer.readUInt32LE(0);
+      if (signature !== 0x04034b50) {
+        return callback(new Error("invalid local file header signature: 0x" + signature.toString(16)));
+      }
+
+      var fileNameLength = buffer.readUInt16LE(26);
+      var extraFieldLength = buffer.readUInt16LE(28);
+      var fileDataStart = entry.relativeOffsetOfLocalHeader + 30 + fileNameLength + extraFieldLength;
+      // We now have enough information to do this bounds check.
+      if (fileDataStart + entry.compressedSize > self.fileSize) {
+        return callback(new Error("file data overflows file bounds: " +
+            fileDataStart + " + " + entry.compressedSize + " > " + self.fileSize));
+      }
+
+      if (options.minimal) {
+        return callback(null, {fileDataStart: fileDataStart});
+      }
+
+      var localFileHeader = new LocalFileHeader();
+      localFileHeader.fileDataStart = fileDataStart;
+
+      // 4 - Version needed to extract (minimum)
+      localFileHeader.versionNeededToExtract = buffer.readUInt16LE(4);
+      // 6 - General purpose bit flag
+      localFileHeader.generalPurposeBitFlag = buffer.readUInt16LE(6);
+      // 8 - Compression method
+      localFileHeader.compressionMethod = buffer.readUInt16LE(8);
+      // 10 - File last modification time
+      localFileHeader.lastModFileTime = buffer.readUInt16LE(10);
+      // 12 - File last modification date
+      localFileHeader.lastModFileDate = buffer.readUInt16LE(12);
+      // 14 - CRC-32
+      localFileHeader.crc32 = buffer.readUInt32LE(14);
+      // 18 - Compressed size
+      localFileHeader.compressedSize = buffer.readUInt32LE(18);
+      // 22 - Uncompressed size
+      localFileHeader.uncompressedSize = buffer.readUInt32LE(22);
+      // 26 - File name length (n)
+      localFileHeader.fileNameLength = fileNameLength;
+      // 28 - Extra field length (m)
+      localFileHeader.extraFieldLength = extraFieldLength;
+      // 30 - File name
+      // 30+n - Extra field
+
+      buffer = newBuffer(fileNameLength + extraFieldLength);
+      self.reader.ref();
+      readAndAssertNoEof(self.reader, buffer, 0, buffer.length, entry.relativeOffsetOfLocalHeader + 30, function(err) {
+        try {
+          if (err) return callback(err);
+          localFileHeader.fileName = buffer.subarray(0, fileNameLength);
+          localFileHeader.extraField = buffer.subarray(fileNameLength);
+          return callback(null, localFileHeader);
+        } finally {
+          self.reader.unref();
+        }
+      });
+    } finally {
+      self.reader.unref();
+    }
+  });
+};
+
+ZipFile.prototype.openReadStreamPromise = function(entry, options) {
+  return new Promise((resolve, reject) => {
+    this.openReadStream(entry, options, function(err, readStream) {
+      if (err) return reject(err);
+      resolve(readStream);
+    });
+  });
+};
+ZipFile.prototype.openReadStreamLowLevelPromise = function(fileDataStart, compressedSize, relativeStart, relativeEnd, decompress, uncompressedSize) {
+  return new Promise((resolve, reject) => {
+    this.openReadStream(fileDataStart, compressedSize, relativeStart, relativeEnd, decompress, uncompressedSize, function(err, readStream) {
+      if (err) return reject(err);
+      resolve(readStream);
+    });
+  });
+};
+ZipFile.prototype.readLocalFileHeaderPromise = function(entry, options) {
+  return new Promise((resolve, reject) => {
+    this.readLocalFileHeader(entry, options, function(err, localFileHeader) {
+      if (err) return reject(err);
+      resolve(localFileHeader);
+    });
+  });
+};
+
+function Entry() {
+}
+Entry.prototype.getLastModDate = function(options) {
+  if (options == null) options = {};
+
+  if (!options.forceDosFormat) {
+    // Check extended fields.
+    for (var i = 0; i < this.extraFields.length; i++) {
+      var extraField = this.extraFields[i];
+      if (extraField.id === 0x5455) {
+        // Info-ZIP "universal timestamp" extended field (`0x5455` aka `"UT"`).
+        // See the Info-ZIP source code unix/unix.c:set_extra_field() and zipfile.c:ef_scan_ut_time().
+        var data = extraField.data;
+        if (data.length < 5) continue; // Too short.
+        // The flags define which of the three fields are present: mtime, atime, ctime.
+        // We only care about mtime.
+        // Also, ctime is never included in practice.
+        // And also, atime is only included in the local file header for some reason
+        // despite the flags lying about its inclusion in the central header.
+        var flags = data[0];
+        var HAS_MTIME = 1;
+        if (!(flags & HAS_MTIME)) continue; // This will realistically never happen.
+        // Although the positions of all of the fields shift around depending on the presence of other fields,
+        // mtime is always first if present, and that's the only one we care about.
+        var posixTimestamp = data.readInt32LE(1);
+        return new Date(posixTimestamp * 1000);
+      } else if (extraField.id === 0x000a) {
+        var data = extraField.data;
+        if (data.length !== 32) continue; // The length is always the same.
+        // 4 bytes reserved
+        // 2 bytes Tag
+        if (data.readUInt16LE(4) !== 1) continue; // Tag1 is actually the only defined Tag.
+        // 2 bytes Size
+        if (data.readUInt16LE(6) !== 24) continue; // Size is always 24.
+        // 8 bytes Mtime
+        var hundredNanoSecondsSince1601 = data.readUInt32LE(8) + 4294967296 * data.readInt32LE(12);
+        // Convert from NTFS to POSIX milliseconds.
+        // The big number below is the milliseconds between year 1601 and year 1970
+        // (i.e. the negative POSIX timestamp of 1601-01-01 00:00:00Z)
+        var millisecondsSince1970 = hundredNanoSecondsSince1601 / 10000 - 11644473600000;
+        // Note on numeric precision: JavaScript Number objects lose precision above Number.MAX_SAFE_INTEGER,
+        // and NTFS timestamps are typically much bigger than that limit.
+        // (MAX_SAFE_INTEGER would represent 1629-07-17T23:58:45.475Z.)
+        // However, we're losing precision in the conversion from 100nanosecond units to millisecond units anyway,
+        // and the time at which we also lose 1-millisecond precision is year 275760, the JavaScript Date limit (by design).
+        // Up through the year 2057, this conversion only drops 4 bits of precision,
+        // which is well under the 13-14 bits ratio between the milliseconds and 100nanoseconds.
+        return new Date(millisecondsSince1970);
+      }
+    }
+  }
+
+  // Fallback to non-extended encoding.
+  return dosDateTimeToDate(this.lastModFileDate, this.lastModFileTime, options.timezone);
+};
+
+Entry.prototype.canDecodeFileData = function() {
+  return (
+    !this.isEncrypted() &&
+    (this.compressionMethod === 0 || this.compressionMethod === 8)
+  );
+};
+Entry.prototype.isEncrypted = function() {
+  return (this.generalPurposeBitFlag & 0x1) !== 0;
+};
+Entry.prototype.isCompressed = function() {
+  return this.compressionMethod === 8;
+};
+
+function LocalFileHeader() {
+}
+
+function dosDateTimeToDate(date, time, timezone) {
+  var day = date & 0x1f; // 1-31
+  var month = (date >> 5 & 0xf) - 1; // 1-12, 0-11
+  var year = (date >> 9 & 0x7f) + 1980; // 0-128, 1980-2108
+
+  var millisecond = 0;
+  var second = (time & 0x1f) * 2; // 0-29, 0-58 (even numbers)
+  var minute = time >> 5 & 0x3f; // 0-59
+  var hour = time >> 11 & 0x1f; // 0-23
+
+  if (timezone == null || timezone === "local") {
+    return new Date(year, month, day, hour, minute, second, millisecond);
+  } else if (timezone === "UTC") {
+    return new Date(Date.UTC(year, month, day, hour, minute, second, millisecond));
+  } else {
+    throw new Error("unrecognized options.timezone: " + options.timezone);
+  }
+}
+
+function getFileNameLowLevel(generalPurposeBitFlag, fileNameBuffer, extraFields, strictFileNames) {
+  var fileName = null;
+
+  // check for Info-ZIP Unicode Path Extra Field (0x7075)
+  // see https://github.com/thejoshwolfe/yauzl/issues/33
+  for (var i = 0; i < extraFields.length; i++) {
+    var extraField = extraFields[i];
+    if (extraField.id === 0x7075) {
+      if (extraField.data.length < 6) {
+        // too short to be meaningful
+        continue;
+      }
+      // Version       1 byte      version of this extra field, currently 1
+      if (extraField.data.readUInt8(0) !== 1) {
+        // > Changes may not be backward compatible so this extra
+        // > field should not be used if the version is not recognized.
+        continue;
+      }
+      // NameCRC32     4 bytes     File Name Field CRC32 Checksum
+      var oldNameCrc32 = extraField.data.readUInt32LE(1);
+      if (crc32(fileNameBuffer) !== oldNameCrc32) {
+        // > If the CRC check fails, this UTF-8 Path Extra Field should be
+        // > ignored and the File Name field in the header should be used instead.
+        continue;
+      }
+      // UnicodeName   Variable    UTF-8 version of the entry File Name
+      fileName = decodeBuffer(extraField.data.subarray(5), true);
+      break;
+    }
+  }
+
+  if (fileName == null) {
+    // The typical case.
+    var isUtf8 = (generalPurposeBitFlag & 0x800) !== 0;
+    fileName = decodeBuffer(fileNameBuffer, isUtf8);
+  }
+
+  if (!strictFileNames) {
+    // Allow backslash.
+    fileName = fileName.replace(/\\/g, "/");
+  }
+  return fileName;
+}
+
+function validateFileName(fileName) {
+  if (fileName.indexOf("\\") !== -1) {
+    return "invalid characters in fileName: " + fileName;
+  }
+  if (/^[a-zA-Z]:/.test(fileName) || /^\//.test(fileName)) {
+    return "absolute path: " + fileName;
+  }
+  if (fileName.split("/").indexOf("..") !== -1) {
+    return "invalid relative path: " + fileName;
+  }
+  // all good
+  return null;
+}
+
+function parseExtraFields(extraFieldBuffer) {
+  var extraFields = [];
+  var i = 0;
+  while (i < extraFieldBuffer.length - 3) {
+    var headerId = extraFieldBuffer.readUInt16LE(i + 0);
+    var dataSize = extraFieldBuffer.readUInt16LE(i + 2);
+    var dataStart = i + 4;
+    var dataEnd = dataStart + dataSize;
+    if (dataEnd > extraFieldBuffer.length) throw new Error("extra field length exceeds extra field buffer size");
+    var dataBuffer = extraFieldBuffer.subarray(dataStart, dataEnd);
+    extraFields.push({
+      id: headerId,
+      data: dataBuffer,
+    });
+    i = dataEnd;
+  }
+  return extraFields;
+}
+
+function readAndAssertNoEof(reader, buffer, offset, length, position, callback) {
+  if (length === 0) {
+    // fs.read will throw an out-of-bounds error if you try to read 0 bytes from a 0 byte file
+    return setImmediate(function() { callback(null, newBuffer(0)); });
+  }
+  reader.read(buffer, offset, length, position, function(err, bytesRead) {
+    if (err) return callback(err);
+    if (bytesRead < length) {
+      return callback(new Error("unexpected EOF"));
+    }
+    callback();
+  });
+}
+
+util.inherits(AssertByteCountStream, Transform);
+function AssertByteCountStream(byteCount) {
+  Transform.call(this);
+  this.actualByteCount = 0;
+  this.expectedByteCount = byteCount;
+}
+AssertByteCountStream.prototype._transform = function(chunk, encoding, cb) {
+  this.actualByteCount += chunk.length;
+  if (this.actualByteCount > this.expectedByteCount) {
+    var msg = "too many bytes in the stream. expected " + this.expectedByteCount + ". got at least " + this.actualByteCount;
+    return cb(new Error(msg));
+  }
+  cb(null, chunk);
+};
+AssertByteCountStream.prototype._flush = function(cb) {
+  if (this.actualByteCount < this.expectedByteCount) {
+    var msg = "not enough bytes in the stream. expected " + this.expectedByteCount + ". got only " + this.actualByteCount;
+    return cb(new Error(msg));
+  }
+  cb();
+};
+
+util.inherits(RandomAccessReader, EventEmitter);
+function RandomAccessReader() {
+  EventEmitter.call(this);
+  this.refCount = 0;
+}
+RandomAccessReader.prototype.ref = function() {
+  this.refCount += 1;
+};
+RandomAccessReader.prototype.unref = function() {
+  var self = this;
+  self.refCount -= 1;
+
+  if (self.refCount > 0) return;
+  if (self.refCount < 0) throw new Error("invalid unref");
+
+  self.close(onCloseDone);
+
+  function onCloseDone(err) {
+    if (err) return self.emit('error', err);
+    self.emit('close');
+  }
+};
+RandomAccessReader.prototype.createReadStream = function(options) {
+  if (options == null) options = {};
+  var start = options.start;
+  var end = options.end;
+  if (start === end) {
+    var emptyStream = new PassThrough();
+    setImmediate(function() {
+      emptyStream.end();
+    });
+    return emptyStream;
+  }
+  var stream = this._readStreamForRange(start, end);
+
+  var destroyed = false;
+  var refUnrefFilter = new RefUnrefFilter(this);
+  stream.on("error", function(err) {
+    setImmediate(function() {
+      if (!destroyed) refUnrefFilter.emit("error", err);
+    });
+  });
+  installDestroyFn(refUnrefFilter, function() {
+    stream.unpipe(refUnrefFilter);
+    refUnrefFilter.unref();
+    stream.destroy();
+  });
+
+  var byteCounter = new AssertByteCountStream(end - start);
+  refUnrefFilter.on("error", function(err) {
+    setImmediate(function() {
+      if (!destroyed) byteCounter.emit("error", err);
+    });
+  });
+  installDestroyFn(byteCounter, function() {
+    destroyed = true;
+    refUnrefFilter.unpipe(byteCounter);
+    refUnrefFilter.destroy();
+  });
+
+  return stream.pipe(refUnrefFilter).pipe(byteCounter);
+};
+RandomAccessReader.prototype._readStreamForRange = function(start, end) {
+  throw new Error("not implemented");
+};
+RandomAccessReader.prototype.read = function(buffer, offset, length, position, callback) {
+  var readStream = this.createReadStream({start: position, end: position + length});
+  var writeStream = new Writable();
+  var written = 0;
+  writeStream._write = function(chunk, encoding, cb) {
+    chunk.copy(buffer, offset + written, 0, chunk.length);
+    written += chunk.length;
+    cb();
+  };
+  writeStream.on("finish", callback);
+  readStream.on("error", function(error) {
+    callback(error);
+  });
+  readStream.pipe(writeStream);
+};
+RandomAccessReader.prototype.close = function(callback) {
+  setImmediate(callback);
+};
+
+util.inherits(RefUnrefFilter, PassThrough);
+function RefUnrefFilter(context) {
+  PassThrough.call(this);
+  this.context = context;
+  this.context.ref();
+  this.unreffedYet = false;
+}
+RefUnrefFilter.prototype._flush = function(cb) {
+  this.unref();
+  cb();
+};
+RefUnrefFilter.prototype.unref = function(cb) {
+  if (this.unreffedYet) return;
+  this.unreffedYet = true;
+  this.context.unref();
+};
+
+var cp437 = '\u0000☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼ !"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~⌂ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ';
+function decodeBuffer(buffer, isUtf8) {
+  if (isUtf8) {
+    return buffer.toString("utf8");
+  } else {
+    var result = "";
+    for (var i = 0; i < buffer.length; i++) {
+      result += cp437[buffer[i]];
+    }
+    return result;
+  }
+}
+
+function readUInt64LE(buffer, offset) {
+  // There is no native function for this, because we can't actually store 64-bit integers precisely.
+  // after 53 bits, JavaScript's Number type (IEEE 754 double) can't store individual integers anymore.
+  // but since 53 bits is a whole lot more than 32 bits, we do our best anyway.
+  // As of 2020, Node has added support for BigInt, which obviates this whole function,
+  // but yauzl hasn't been updated to depend on BigInt (yet?).
+  var lower32 = buffer.readUInt32LE(offset);
+  var upper32 = buffer.readUInt32LE(offset + 4);
+  // we can't use bitshifting here, because JavaScript bitshifting only works on 32-bit integers.
+  return upper32 * 0x100000000 + lower32;
+  // as long as we're bounds checking the result of this function against the total file size,
+  // we'll catch any overflow errors, because we already made sure the total file size was within reason.
+}
+
+// Node 10 deprecated new Buffer().
+var newBuffer;
+if (typeof Buffer.allocUnsafe === "function") {
+  newBuffer = function(len) {
+    return Buffer.allocUnsafe(len);
+  };
+} else {
+  newBuffer = function(len) {
+    return new Buffer(len);
+  };
+}
+
+// Node 8 introduced a proper destroy() implementation on writable streams.
+function installDestroyFn(stream, fn) {
+  if (typeof stream.destroy === "function") {
+    // New API.
+    stream._destroy = function(err, cb) {
+      fn();
+      if (cb != null) cb(err);
+    };
+  } else {
+    // Old API.
+    stream.destroy = fn;
+  }
+}
+
+function defaultCallback(err) {
+  if (err) throw err;
+}
+
+
+/***/ }),
+
 /***/ 8327:
 /***/ ((module) => {
 
@@ -73083,14 +75848,6 @@ module.exports = require("node:worker_threads");
 
 "use strict";
 module.exports = require("node:zlib");
-
-/***/ }),
-
-/***/ 6928:
-/***/ ((module) => {
-
-"use strict";
-module.exports = require("path");
 
 /***/ }),
 
@@ -73851,8 +76608,8 @@ function file_command_prepareKeyValueMessage(key, value) {
     return `${key}<<${delimiter}${external_os_namespaceObject.EOL}${convertedValue}${external_os_namespaceObject.EOL}${delimiter}`;
 }
 //# sourceMappingURL=file-command.js.map
-// EXTERNAL MODULE: external "path"
-var external_path_ = __nccwpck_require__(6928);
+;// CONCATENATED MODULE: external "path"
+const external_path_namespaceObject = require("path");
 // EXTERNAL MODULE: external "http"
 var external_http_ = __nccwpck_require__(8611);
 // EXTERNAL MODULE: external "https"
@@ -75219,7 +77976,7 @@ function tryGetExecutablePath(filePath, extensions) {
         if (stats && stats.isFile()) {
             if (IS_WINDOWS) {
                 // on Windows, test for valid extension
-                const upperExt = external_path_.extname(filePath).toUpperCase();
+                const upperExt = external_path_namespaceObject.extname(filePath).toUpperCase();
                 if (extensions.some(validExt => validExt.toUpperCase() === upperExt)) {
                     return filePath;
                 }
@@ -75248,11 +78005,11 @@ function tryGetExecutablePath(filePath, extensions) {
                 if (IS_WINDOWS) {
                     // preserve the case of the actual file (since an extension was appended)
                     try {
-                        const directory = external_path_.dirname(filePath);
-                        const upperName = external_path_.basename(filePath).toUpperCase();
+                        const directory = external_path_namespaceObject.dirname(filePath);
+                        const upperName = external_path_namespaceObject.basename(filePath).toUpperCase();
                         for (const actualName of yield readdir(directory)) {
                             if (upperName === actualName.toUpperCase()) {
-                                filePath = external_path_.join(directory, actualName);
+                                filePath = external_path_namespaceObject.join(directory, actualName);
                                 break;
                             }
                         }
@@ -75472,7 +78229,7 @@ function findInPath(tool) {
         // build the list of extensions to try
         const extensions = [];
         if (IS_WINDOWS && process.env['PATHEXT']) {
-            for (const extension of process.env['PATHEXT'].split(external_path_.delimiter)) {
+            for (const extension of process.env['PATHEXT'].split(external_path_namespaceObject.delimiter)) {
                 if (extension) {
                     extensions.push(extension);
                 }
@@ -75487,7 +78244,7 @@ function findInPath(tool) {
             return [];
         }
         // if any path separators, return empty
-        if (tool.includes(external_path_.sep)) {
+        if (tool.includes(external_path_namespaceObject.sep)) {
             return [];
         }
         // build the list of directories
@@ -75498,7 +78255,7 @@ function findInPath(tool) {
         // across platforms.
         const directories = [];
         if (process.env.PATH) {
-            for (const p of process.env.PATH.split(external_path_.delimiter)) {
+            for (const p of process.env.PATH.split(external_path_namespaceObject.delimiter)) {
                 if (p) {
                     directories.push(p);
                 }
@@ -75507,7 +78264,7 @@ function findInPath(tool) {
         // find all matches
         const matches = [];
         for (const directory of directories) {
-            const filePath = yield tryGetExecutablePath(external_path_.join(directory, tool), extensions);
+            const filePath = yield tryGetExecutablePath(external_path_namespaceObject.join(directory, tool), extensions);
             if (filePath) {
                 matches.push(filePath);
             }
@@ -75938,7 +78695,7 @@ class ToolRunner extends external_events_.EventEmitter {
                 (this.toolPath.includes('/') ||
                     (toolrunner_IS_WINDOWS && this.toolPath.includes('\\')))) {
                 // prefer options.cwd if it is specified, however options.cwd may also need to be rooted
-                this.toolPath = external_path_.resolve(process.cwd(), this.options.cwd || process.cwd(), this.toolPath);
+                this.toolPath = external_path_namespaceObject.resolve(process.cwd(), this.options.cwd || process.cwd(), this.toolPath);
             }
             // if the tool is only a file name, then resolve it from the PATH
             // otherwise verify it exists (add extension on Windows if necessary)
@@ -81213,7 +83970,7 @@ const safeJSON = (text) => {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 //# sourceMappingURL=sleep.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/version.mjs
-const api_version_VERSION = '0.27.1'; // x-release-please-version
+const api_version_VERSION = '0.46.11'; // x-release-please-version
 //# sourceMappingURL=version.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/internal/detect-platform.mjs
 // File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
@@ -81486,6 +84243,11 @@ var node_modules_undici = __nccwpck_require__(4228);
 
 
 
+// For requests whose server responds only after finishing long work (no bytes
+// until then). Matches the ingress proxy-read-timeout so the client is never
+// the first to give up. undici's defaults are 300s, which would abort e.g. an
+// instance-side artifact upload that takes longer.
+const longRequestTimeouts = { headersTimeout: 3600000, bodyTimeout: 3600000 };
 class NodeProxyTransport {
     constructor() {
         this.websocketAgents = new Map();
@@ -81496,6 +84258,20 @@ class NodeProxyTransport {
             return fetch(input, {
                 ...(init ?? {}),
                 dispatcher: this.getEnvHttpProxyAgent(),
+            });
+        };
+        /**
+         * fetch for requests that legitimately receive no response bytes for many
+         * minutes (the server answers only after completing long work). Plain fetch
+         * would abort them at undici's default 300s headersTimeout.
+         * EnvHttpProxyAgent covers the no-proxy case too: it routes non-proxied
+         * origins through an internal Agent built with these same options.
+         */
+        this.fetchLongRequest = async (input, init) => {
+            this.longRequestDispatcher ?? (this.longRequestDispatcher = new node_modules_undici/* EnvHttpProxyAgent */.J2(longRequestTimeouts));
+            return fetch(input, {
+                ...(init ?? {}),
+                dispatcher: this.longRequestDispatcher,
             });
         };
     }
@@ -81723,6 +84499,8 @@ const formatRequestDetails = (details) => {
         details.headers = Object.fromEntries((details.headers instanceof Headers ? [...details.headers] : Object.entries(details.headers)).map(([name, value]) => [
             name,
             (name.toLowerCase() === 'authorization' ||
+                name.toLowerCase() === 'api-key' ||
+                name.toLowerCase() === 'x-api-key' ||
                 name.toLowerCase() === 'cookie' ||
                 name.toLowerCase() === 'set-cookie') ?
                 '***'
@@ -82189,6 +84967,25 @@ class APIResource {
     }
 }
 //# sourceMappingURL=resource.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/resources/analytics.mjs
+// File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
+
+class Analytics extends APIResource {
+    /**
+     * Get analytics for the authenticated organization
+     */
+    get(query, options) {
+        return this._client.get('/v1/analytics', { query, ...options });
+    }
+    /**
+     * Returns per-instance analytics grouped by minute bucket for detailed chart
+     * views.
+     */
+    getInstances(query, options) {
+        return this._client.get('/v1/analytics/instances', { query, ...options });
+    }
+}
+//# sourceMappingURL=analytics.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/internal/headers.mjs
 // File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
 
@@ -82376,6 +85173,44 @@ class AndroidInstances extends APIResource {
     }
 }
 //# sourceMappingURL=android-instances.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/resources/gradle-instances.mjs
+// Hand-written following the Stainless resource pattern; a future generation
+// from the OpenAPI spec reconciles with this file.
+
+
+
+
+class GradleInstances extends APIResource {
+    /**
+     * Create a gradle instance
+     */
+    create(params, options) {
+        const { reuseIfExists, wait, ...body } = params;
+        return this._client.post('/v1/gradle_instances', { query: { reuseIfExists, wait }, body, ...options });
+    }
+    /**
+     * List gradle instances
+     */
+    list(query = {}, options) {
+        return this._client.getAPIList('/v1/gradle_instances', (Items), { query, ...options });
+    }
+    /**
+     * Delete gradle instance with given name
+     */
+    delete(id, options) {
+        return this._client.delete(path_path `/v1/gradle_instances/${id}`, {
+            ...options,
+            headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
+        });
+    }
+    /**
+     * Get gradle instance with given ID
+     */
+    get(id, options) {
+        return this._client.get(path_path `/v1/gradle_instances/${id}`, options);
+    }
+}
+//# sourceMappingURL=gradle-instances.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/resources/ios-instances.mjs
 // File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
 
@@ -82413,6 +85248,21 @@ class IosInstances extends APIResource {
     }
 }
 //# sourceMappingURL=ios-instances.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/resources/scoped-tokens.mjs
+// File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
+
+class ScopedTokens extends APIResource {
+    /**
+     * Mint a short-lived scoped token whose scopes limit what the holder can do, e.g.
+     * install a specific asset on a device through the registry. The token is verified
+     * offline by services holding the token signing public key and cannot be revoked,
+     * so keep TTLs short. It is bound to the authenticated caller's organization.
+     */
+    create(body, options) {
+        return this._client.post('/v1/scoped_tokens', { body, ...options });
+    }
+}
+//# sourceMappingURL=scoped-tokens.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/resources/assets.mjs
 // File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
 
@@ -82459,10 +85309,41 @@ class assets_Assets extends APIResource {
 
 
 
+/**
+ * Body init for the signed-URL PUT. Without a progress callback the buffer is sent
+ * directly and fetch derives Content-Length from it. With one, the buffer is wrapped
+ * in a ReadableStream so the callback can fire as chunks are pulled onto the socket;
+ * the explicit Content-Length header set by the caller keeps the request non-chunked,
+ * which signed URLs require.
+ */
+function uploadBodyInit(data, onProgress) {
+    if (!onProgress) {
+        return { body: data };
+    }
+    const chunkSize = 256 * 1024;
+    let sent = 0;
+    const stream = new ReadableStream({
+        pull(controller) {
+            if (sent >= data.length) {
+                controller.close();
+                return;
+            }
+            const chunk = data.subarray(sent, Math.min(sent + chunkSize, data.length));
+            sent += chunk.length;
+            controller.enqueue(chunk);
+            onProgress(sent, data.length);
+        },
+    });
+    return { body: stream, duplex: 'half' };
+}
 class Assets extends assets_Assets {
     async getOrUpload(body, options) {
         const creationResponse = await this.getOrCreate({
-            name: body.name ?? (0,external_path_.basename)(body.path),
+            name: body.name ?? (0,external_path_namespaceObject.basename)(body.path),
+            kind: body.kind ?? 'App',
+            ...(body.platform && { platform: body.platform }),
+            ...(body.ttl && { ttl: body.ttl }),
+            ...body.uploadOptions,
         }, options);
         const data = await external_fs_.promises.readFile(body.path);
         const md5 = (0,external_crypto_.createHash)('md5').update(data).digest('hex');
@@ -82471,16 +85352,23 @@ class Assets extends assets_Assets {
                 id: creationResponse.id,
                 name: creationResponse.name,
                 signedDownloadUrl: creationResponse.signedDownloadUrl,
+                kind: creationResponse.kind,
+                ...(creationResponse.platform && { platform: creationResponse.platform }),
                 md5: creationResponse.md5,
+                ...(creationResponse.expiresAt && { expiresAt: creationResponse.expiresAt }),
             };
         }
+        // Content-Length is set manually only for the streamed body; for the buffered
+        // body fetch computes it itself, and setting it too makes Node 22's built-in
+        // fetch send a duplicate that the npm undici proxy dispatcher rejects with
+        // "invalid content-length header" whenever HTTP(S)_PROXY is set.
         const uploadResponse = await proxy_transport_nodeProxyTransport.fetch(creationResponse.signedUploadUrl, {
             headers: {
-                'Content-Length': data.length.toString(),
+                ...(body.onUploadProgress && { 'Content-Length': data.length.toString() }),
                 'Content-Type': 'application/octet-stream',
             },
             method: 'PUT',
-            body: data,
+            ...uploadBodyInit(data, body.onUploadProgress),
         });
         if (uploadResponse.status !== 200) {
             throw new Error(`Failed to upload asset: ${uploadResponse.status} ${await uploadResponse.text()}`);
@@ -82489,7 +85377,10 @@ class Assets extends assets_Assets {
             id: creationResponse.id,
             name: creationResponse.name,
             signedDownloadUrl: creationResponse.signedDownloadUrl,
+            kind: creationResponse.kind,
+            ...(creationResponse.platform && { platform: creationResponse.platform }),
             md5,
+            ...(creationResponse.expiresAt && { expiresAt: creationResponse.expiresAt }),
         };
     }
 }
@@ -82542,6 +85433,193 @@ const OPEN = node/* OPEN */.vP;
 const createEventSource = node/* createEventSource */.iv;
 
 
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/xcode-cache.mjs
+
+
+/**
+ * The instance was gone before it said anything about its cache, so there is no last state to
+ * summarise. Distinct from a follow that ends with `gone: true`, which at least saw one.
+ */
+class XcodeCacheGoneError extends Error {
+    constructor(instanceId) {
+        super(`Instance ${instanceId} was gone before it reported any cache status`);
+        this.instanceId = instanceId;
+        this.name = 'XcodeCacheGoneError';
+    }
+}
+class XcodeCacheTimeoutError extends Error {
+    constructor(side, timeoutMs, cache) {
+        super(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for the cache ${side} to finish` +
+            (cache ? ` (last phase: ${cache[side].phase})` : ''));
+        this.side = side;
+        this.timeoutMs = timeoutMs;
+        this.cache = cache;
+        this.name = 'XcodeCacheTimeoutError';
+    }
+}
+const DEFAULT_TIMEOUT_MS = {
+    restore: 20 * 60 * 1000,
+    save: 12 * 60 * 1000,
+};
+/** Phases past which nothing more will happen. */
+function isRestoreTerminal(phase) {
+    return (phase === 'disabled' ||
+        phase === 'unsupported' ||
+        phase === 'restored' ||
+        phase === 'skipped' ||
+        phase === 'failed');
+}
+/**
+ * Separates the one outcome worth reacting to from the terminal phases that just mean "cold,
+ * carry on". A caller that created an instance for a warm workspace deletes it on a failure,
+ * but a fallback to a cold build leaves a perfectly usable instance behind.
+ */
+function isRestoreFailure(phase) {
+    return phase === 'failed';
+}
+function isSaveTerminal(phase) {
+    return (phase === 'disabled' ||
+        phase === 'published' ||
+        phase === 'skipped' ||
+        phase === 'failed' ||
+        phase === 'timed_out');
+}
+function isCacheTerminal(cache, side) {
+    return side === 'restore' ? isRestoreTerminal(cache.restore.phase) : isSaveTerminal(cache.save.phase);
+}
+/**
+ * Follows an instance's cache status until the chosen side reaches a terminal phase, the
+ * instance is collected, or the wait times out.
+ *
+ * The transport is the same endpoint that serves a JSON snapshot, asked for as an event
+ * stream. The server emits on phase change only, so every callback is a real transition.
+ */
+function followXcodeCache(target, options = {}) {
+    const side = options.side ?? 'restore';
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS[side];
+    let base = target.baseURL;
+    while (base.endsWith('/'))
+        base = base.slice(0, -1);
+    const url = `${base}/v1/xcode_instances/${encodeURIComponent(target.instanceId)}/cache`;
+    return new Promise((resolve, reject) => {
+        let last;
+        let lastKey = '';
+        let settled = false;
+        const finish = (fn) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            options.signal?.removeEventListener('abort', onAbort);
+            try {
+                source.close();
+            }
+            catch {
+                // A stream that never opened has nothing to close.
+            }
+            fn();
+        };
+        const timer = setTimeout(() => finish(() => reject(new XcodeCacheTimeoutError(side, timeoutMs, last))), timeoutMs);
+        const onAbort = () => finish(() => reject(options.signal?.reason ?? new Error('aborted')));
+        let confirming = false;
+        const confirmGone = () => {
+            if (confirming || settled)
+                return;
+            confirming = true;
+            proxy_transport_nodeProxyTransport
+                .fetch(url, {
+                headers: { Authorization: `Bearer ${target.apiKey}`, Accept: 'application/json' },
+            })
+                .then(async (res) => {
+                confirming = false;
+                if (res.status !== 404) {
+                    await res.text().catch(() => undefined);
+                    return;
+                }
+                finish(() => last ? resolve({ cache: last, gone: true }) : reject(new XcodeCacheGoneError(target.instanceId)));
+            })
+                .catch(() => {
+                confirming = false;
+            });
+        };
+        // The endpoint answers from the region, which keeps the instance while it terminates and
+        // drops it once it is collected, so a 404 is the instance being over rather than a fault.
+        // Without this the client treats it as a connection to retry and follows a gone instance
+        // until the timeout, which is minutes of a command that looks hung and says nothing.
+        const fetchOrGone = async (input, init) => {
+            const res = await proxy_transport_nodeProxyTransport.fetch(input, init);
+            if (res.status === 404) {
+                finish(() => last ? resolve({ cache: last, gone: true }) : reject(new XcodeCacheGoneError(target.instanceId)));
+            }
+            return res;
+        };
+        const source = createEventSource({
+            url,
+            fetch: fetchOrGone,
+            onConnect: () => options.onOpen?.(),
+            headers: {
+                Authorization: `Bearer ${target.apiKey}`,
+                Accept: 'text/event-stream',
+            },
+            onMessage: (message) => {
+                if (message.event !== 'cache' && message.event !== 'gone')
+                    return;
+                let cache;
+                try {
+                    cache = JSON.parse(typeof message.data === 'string' ? message.data : String(message.data));
+                }
+                catch (err) {
+                    finish(() => reject(new Error(`Cache stream sent unreadable data: ${err}`)));
+                    return;
+                }
+                last = cache;
+                if (message.event === 'gone') {
+                    // The server also ends the stream this way when its own watch is cut short, which
+                    // Kubernetes does routinely on a long one, so a snapshot decides which it was. The
+                    // client library reconnects on its own when the instance is in fact still there.
+                    confirmGone();
+                    return;
+                }
+                // A reconnect replays the current state, which is not a transition.
+                const key = `${cache.restore.phase}/${cache.restore.reason ?? ''}|${cache.save.phase}/${cache.save.reason ?? ''}`;
+                if (key !== lastKey) {
+                    lastKey = key;
+                    options.onUpdate?.(cache);
+                }
+                if (isCacheTerminal(cache, side)) {
+                    finish(() => resolve({ cache, gone: false }));
+                }
+            },
+        });
+        if (options.signal?.aborted) {
+            onAbort();
+            return;
+        }
+        options.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+//# sourceMappingURL=xcode-cache.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/internal/sse-fetch.mjs
+/**
+ * Wraps a fetch for use with eventsource-client, which swallows a REJECTED
+ * fetch (connection refused, instance gone) into a silent reconnect loop
+ * without ever calling onDisconnect. The wrapper reports the rejection so the
+ * caller can settle its promise instead of hanging while the client
+ * reconnect-loops. exec-client has the same latent hazard and should adopt
+ * this when touched next.
+ */
+function sseFetch(fetchImpl, onRejected) {
+    return async (input, init) => {
+        try {
+            return await fetchImpl(input, init);
+        }
+        catch (err) {
+            onRejected(err);
+            throw err;
+        }
+    };
+}
+//# sourceMappingURL=sse-fetch.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/exec-client.mjs
 /**
  * Client for executing commands on limbuild server with streaming output.
@@ -82551,11 +85629,37 @@ const createEventSource = node/* createEventSource */.iv;
  */
 
 
+
+/**
+ * Give-up policy for the exec event stream. The EventSource reconnects
+ * forever on its own, so a dead exec (deleted instance, expired record)
+ * would otherwise retry until the one-hour completion timeout. Proof of
+ * life resets the clock: a delivered event, or a clean connection that
+ * stays open healthyConnectionMs (long compiles stream nothing for
+ * minutes while intermediaries kill idle connections). The window is
+ * wide enough to ride out real transient outages (an ingress redeploy, a
+ * VPN reconnect); tightening it trades outage tolerance for faster
+ * dead-exec detection. It is measured in time, not attempts: the server
+ * steers the retry delay through SSE `retry:` frames, so an attempt
+ * count would put the give-up horizon under remote control.
+ *
+ * @internal Mutable for tests only.
+ */
+const sseStreamPolicy = {
+    healthyConnectionMs: 15000,
+    giveUpAfterMs: 300000,
+};
+/** The event stream kept failing past the give-up window; remote state unknown. */
+class ExecStreamLostError extends Error {
+}
+/** The server closed the event stream for good (HTTP 204). */
+class ExecStreamClosedError extends Error {
+}
 /**
  * A Readable-like stream interface, similar to Node.js stream.Readable.
  * Emits 'data' for each chunk and 'close' when the stream ends.
  */
-class src_ReadableStream {
+class exec_client_ReadableStream {
     constructor() {
         this.dataListeners = [];
         this.closeListeners = [];
@@ -82601,23 +85705,39 @@ class src_ReadableStream {
 class ExecChildProcess {
     constructor(request, options) {
         /** Command stream - emits the executed command and then closes */
-        this.command = new src_ReadableStream();
+        this.command = new exec_client_ReadableStream();
         /** Stdout stream - emits 'data' and 'close' events */
-        this.stdout = new src_ReadableStream();
+        this.stdout = new exec_client_ReadableStream();
         /** Stderr stream - emits 'data' and 'close' events */
-        this.stderr = new src_ReadableStream();
+        this.stderr = new exec_client_ReadableStream();
         this.exitListeners = [];
         this.abortController = new AbortController();
         this.sseConnection = null;
         this.killed = false;
+        // Start of the stream's current unbroken failure streak, 0 while
+        // healthy. run() reads it to classify a completion timeout that
+        // expired while the stream was already dead.
+        this.streamDeadSince = 0;
+        this.detached = false;
+        this.appStoreEvent = null;
+        this.playstoreEvent = null;
         this.options = options;
         this.log = options.log ?? (() => { });
+        this.startedPromise = new Promise((resolve, reject) => {
+            this.resolveStarted = resolve;
+            this.rejectStarted = reject;
+        });
+        // Most callers await the terminal result and never call detach(); keep the
+        // dormant startup promise from becoming an unhandled rejection for them.
+        void this.startedPromise.catch(() => { });
         if (request instanceof Promise) {
             this.resultPromise = request.then((r) => this.run(r));
         }
         else {
             this.resultPromise = this.run(request);
         }
+        // Fail detach() as well when request preparation or POST /exec fails.
+        void this.resultPromise.catch((err) => this.rejectStarted(err));
     }
     /** Implement PromiseLike so this object can be awaited */
     then(onfulfilled, onrejected) {
@@ -82638,6 +85758,20 @@ class ExecChildProcess {
         }
         return this;
     }
+    /**
+     * Return once the remote execution has been accepted, without opening its
+     * event stream or waiting for completion. Call immediately after creating
+     * the process. The remote execution keeps running; use a build-finish
+     * webhook or the build-log APIs to observe its terminal result.
+     */
+    detach() {
+        this.detached = true;
+        // The caller observes startup failures through startedPromise. Mark the
+        // completion promise handled because detached callers intentionally never
+        // await it.
+        void this.resultPromise.catch(() => { });
+        return this.startedPromise;
+    }
     /** Send a signal to terminate the process */
     async kill() {
         this.killed = true;
@@ -82647,7 +85781,7 @@ class ExecChildProcess {
             this.sseConnection = null;
         }
         if (!this.execId) {
-            this.log('warn', 'Failed to cancel build: execId is not set');
+            this.log('warn', 'Failed to cancel execution: execId is not set');
             return;
         }
         try {
@@ -82657,16 +85791,25 @@ class ExecChildProcess {
                     Authorization: `Bearer ${this.options.token}`,
                 },
             });
-            this.log('info', 'Build cancelled');
+            this.log('info', 'Execution cancelled');
         }
         catch (err) {
-            this.log('warn', `Failed to cancel build: ${err}`);
+            this.log('warn', `Failed to cancel execution: ${err}`);
         }
     }
     async run(request) {
         const { log } = this;
         const { apiUrl, token } = this.options;
-        // 1. Trigger the build via POST /exec
+        // 1. Trigger the build via POST /exec.
+        // additionalMetadata is a client-only carrier (no daemon reads it; it is
+        // spread into ExecResult below so callers can surface the download URL), so
+        // it is stripped from the wire body: the daemon OpenAPI schemas do not
+        // declare it, and sending it would 400 under strict request validation.
+        // The 'run' command has no artifact upload and never carries it.
+        const wireRequest = { ...request };
+        if ('additionalMetadata' in wireRequest) {
+            delete wireRequest.additionalMetadata;
+        }
         let execRes;
         try {
             execRes = await proxy_transport_nodeProxyTransport.fetch(`${apiUrl}/exec`, {
@@ -82675,12 +85818,13 @@ class ExecChildProcess {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${token}`,
                 },
-                body: JSON.stringify(request),
+                body: JSON.stringify(wireRequest),
                 signal: this.abortController.signal,
             });
         }
         catch (err) {
             if (this.killed) {
+                this.rejectStarted(new Error('Execution cancelled before it started'));
                 this.command.emit('close');
                 this.stdout.emit('close');
                 this.stderr.emit('close');
@@ -82693,32 +85837,82 @@ class ExecChildProcess {
         }
         if (!execRes.ok) {
             const text = await execRes.text();
-            throw new Error(`exec failed: ${execRes.status} ${text}`);
+            let message = text;
+            try {
+                // The daemon returns an APIError JSON body; surface its message
+                // instead of the raw escaped JSON.
+                message = JSON.parse(text).message || text;
+            }
+            catch {
+                // Not JSON; keep the raw body.
+            }
+            throw new Error(`exec failed: ${execRes.status} ${message}`);
         }
         const execData = (await execRes.json());
         this.execId = execData.execId;
-        log('debug', `Build started: ${this.execId}`);
+        log('debug', `Execution started: ${this.execId}`);
+        this.resolveStarted(this.execId);
+        if (this.detached) {
+            // An unresolved promise holds no Node.js event-loop resources. Keeping
+            // the terminal result pending accurately reflects that this client
+            // deliberately stopped observing the remote execution.
+            this.command.emit('close');
+            this.stdout.emit('close');
+            this.stderr.emit('close');
+            return new Promise(() => { });
+        }
         // 2. Stream logs via SSE and wait for exit code
         const eventsUrl = `${apiUrl}/exec/${this.execId}/events`;
-        const timeoutMs = 3600 * 1000; // 1 hour max
+        // 1 hour max for the build itself; a TestFlight request extends the
+        // budget by its server-side verdict watch plus upload headroom so a long
+        // build is not force-failed client-side while the server still succeeds.
+        let timeoutMs = 3600 * 1000;
+        if (request.command === 'xcodebuild' && request.testflight) {
+            timeoutMs += (Math.max(0, request.testflight.waitTimeoutSeconds ?? 0) + 900) * 1000;
+        }
+        else if (request.command === 'run') {
+            timeoutMs = (Math.max(1, request.timeoutSeconds ?? 3600) + 60) * 1000;
+        }
         let exitCode;
+        let timedOut = false;
+        let incomplete;
         let timeoutId;
         try {
             exitCode = await Promise.race([
                 this.connectSSE(eventsUrl),
                 new Promise((_, reject) => {
-                    timeoutId = setTimeout(() => reject(new Error('SSE timeout')), timeoutMs);
+                    timeoutId = setTimeout(() => reject(new Error('SSE completion timeout')), timeoutMs);
                 }),
             ]);
         }
-        catch {
+        catch (err) {
             if (this.killed) {
-                log('debug', 'Build killed');
+                log('debug', 'Execution killed');
                 exitCode = -1;
             }
             else {
-                log('warn', 'SSE completion timeout');
+                // The client stopped waiting; the fabricated exit code must not
+                // read as a build failure. The structured reason lets callers give
+                // the right advice: a dead stream means the execution may be gone,
+                // while a genuine timeout means it may still be running. A budget
+                // that expires mid-failure-streak (short run timeouts undercut the
+                // stream's own give-up window) counts as a stream problem too.
+                let message = err instanceof Error ? err.message : String(err);
+                const streakMs = this.streamDeadSince > 0 ? Date.now() - this.streamDeadSince : 0;
+                let reason = err instanceof ExecStreamClosedError ? 'stream-closed'
+                    : err instanceof ExecStreamLostError ? 'stream-lost'
+                        : 'timeout';
+                if (reason === 'timeout' && streakMs > 0) {
+                    reason = 'stream-lost';
+                    message =
+                        `the completion budget expired while the event stream had already been failing ` +
+                            `for ${Math.round(streakMs / 1000)}s; the execution may no longer exist ` +
+                            `(instance deleted or record expired)`;
+                }
+                incomplete = { reason, message };
+                log('warn', message);
                 exitCode = 1;
+                timedOut = true;
             }
         }
         finally {
@@ -82744,66 +85938,188 @@ class ExecChildProcess {
             exitCode,
             execId: this.execId,
             status,
-            ...(request.additionalMetadata ?? {}),
+            ...('additionalMetadata' in request ? request.additionalMetadata ?? {} : {}),
+            ...(this.appStoreEvent ? { appstore: this.appStoreEvent } : {}),
+            ...(this.playstoreEvent ? { playstore: this.playstoreEvent } : {}),
+            ...(timedOut ? { timedOut } : {}),
+            ...(incomplete ? { incomplete } : {}),
         };
-        this.log('debug', `Build finished: ${result.status} (exit ${result.exitCode})`);
+        this.log('debug', `Execution finished: ${result.status} (exit ${result.exitCode})`);
         return result;
     }
     /**
      * Opens an SSE connection and routes streamed events to the exposed command/stdout/stderr streams.
      * Resolves with the exit code when an 'exitCode' event arrives.
-     * Rejects when the abort signal fires (kill or cleanup).
+     * Rejects when the abort signal fires (kill or cleanup), when the server
+     * closes the stream for good, or when the give-up clock runs out.
      */
     connectSSE(eventsUrl) {
         return new Promise((resolve, reject) => {
-            if (this.abortController.signal.aborted) {
+            const signal = this.abortController.signal;
+            if (signal.aborted) {
                 reject(new Error('killed'));
                 return;
             }
-            try {
-                const eventSource = createEventSource({
-                    url: eventsUrl,
-                    fetch: proxy_transport_nodeProxyTransport.fetch,
-                    headers: { Authorization: `Bearer ${this.options.token}` },
-                    onMessage: (message) => {
-                        const data = typeof message.data === 'string' ? message.data : String(message.data ?? '');
-                        const eventType = message.event;
-                        if (eventType === 'command') {
-                            this.command.emit('data', data);
-                        }
-                        else if (eventType === 'stdout') {
-                            this.stdout.emit('data', data);
-                        }
-                        else if (eventType === 'stderr') {
-                            this.stderr.emit('data', data);
-                        }
-                        else if (eventType === 'exitCode') {
-                            const exitCode = parseInt(data, 10);
-                            if (Number.isNaN(exitCode)) {
-                                this.log('warn', `SSE exitCode event has invalid data: ${data}`);
-                                return;
-                            }
-                            this.log('debug', `Build completed via SSE: exitCode=${exitCode}`);
-                            resolve(exitCode);
-                        }
-                    },
-                    onDisconnect: () => {
-                        if (!this.killed) {
-                            this.log('warn', 'SSE disconnected');
-                        }
-                    },
-                });
-                this.sseConnection = eventSource;
-                this.abortController.signal.addEventListener('abort', () => reject(new Error('killed')), {
-                    once: true,
-                });
-            }
-            catch (err) {
-                if (!this.killed) {
-                    this.log('warn', `SSE setup failed: ${err}`);
+            // Settle-once pair. Both paths close the source: the EventSource
+            // reconnects on its own otherwise, even after the promise is done.
+            let settled = false;
+            let connectedAt = 0;
+            let lastCycleAt = 0;
+            let lastCycleMono = 0;
+            let proofOfLifeThisCycle = false;
+            let cleanResponseThisCycle = false;
+            let lastStreamError;
+            const cleanup = () => {
+                eventSource.close();
+                signal.removeEventListener('abort', onAbort);
+            };
+            const succeed = (exitCode) => {
+                if (settled)
+                    return;
+                settled = true;
+                cleanup();
+                resolve(exitCode);
+            };
+            const fail = (error) => {
+                if (settled)
+                    return;
+                settled = true;
+                cleanup();
+                reject(error);
+            };
+            const onAbort = () => fail(new Error('killed'));
+            // Stream health is judged at the fetch surface, where the response
+            // status is visible; the library fires onConnect for error responses
+            // too, so an error page held open must not read as a healthy
+            // connection. An HTTP 204 makes the EventSource close for good
+            // without reporting anything, so it must fail here. A rejected fetch
+            // never reaches onDisconnect (the hazard sseFetch exists for):
+            // capture it for the give-up message and let the clock decide, so
+            // one transient refusal does not kill a live build.
+            const fetchWithStreamPolicy = async (input, init) => {
+                const response = await proxy_transport_nodeProxyTransport.fetch(input, init);
+                if (response.status === 204) {
+                    fail(new ExecStreamClosedError(`event stream to ${eventsUrl} was closed by the server (HTTP 204)`));
                 }
-                reject(err);
-            }
+                else if (!response.ok) {
+                    lastStreamError = new Error(`server answered HTTP ${response.status}`);
+                }
+                cleanResponseThisCycle = response.ok;
+                return response;
+            };
+            const eventSource = createEventSource({
+                url: eventsUrl,
+                fetch: sseFetch(fetchWithStreamPolicy, (err) => {
+                    lastStreamError = err instanceof Error ? err : new Error(String(err));
+                }),
+                headers: { Authorization: `Bearer ${this.options.token}` },
+                onConnect: () => {
+                    connectedAt = Date.now();
+                },
+                // Comments count as proof of life, so a server-side keepalive
+                // works without a client change (onMessage never sees them).
+                onComment: () => {
+                    proofOfLifeThisCycle = true;
+                },
+                // Fires once per broken cycle, before the retry timer is armed, on
+                // both failure paths (request rejected, stream ended). This is
+                // where the give-up clock runs.
+                onScheduleReconnect: () => {
+                    if (settled || this.killed) {
+                        return;
+                    }
+                    const now = Date.now();
+                    const mono = performance.now();
+                    const livedMs = connectedAt > 0 ? now - connectedAt : 0;
+                    connectedAt = 0;
+                    // Date.now() is wall clock: a laptop waking from sleep (or a
+                    // clock step) would arrive with the whole window already
+                    // "elapsed" and fail on its first attempt. Sleep is the wall
+                    // clock advancing while the monotonic clock stands still; a
+                    // large drift between the two restarts the streak. Long server
+                    // retry delays and hanging connects advance both clocks equally
+                    // and keep counting.
+                    if (this.streamDeadSince > 0 && lastCycleAt > 0) {
+                        const wallGapMs = now - lastCycleAt;
+                        const monoGapMs = mono - lastCycleMono;
+                        if (wallGapMs - monoGapMs > 30000) {
+                            this.streamDeadSince = now;
+                        }
+                    }
+                    lastCycleAt = now;
+                    lastCycleMono = mono;
+                    const healthy = proofOfLifeThisCycle ||
+                        (cleanResponseThisCycle && livedMs >= sseStreamPolicy.healthyConnectionMs);
+                    proofOfLifeThisCycle = false;
+                    cleanResponseThisCycle = false;
+                    if (healthy) {
+                        this.streamDeadSince = 0;
+                        lastStreamError = undefined;
+                        return;
+                    }
+                    if (this.streamDeadSince === 0) {
+                        this.streamDeadSince = now;
+                        this.log('warn', 'SSE disconnected; reconnecting');
+                        return;
+                    }
+                    if (now - this.streamDeadSince >= sseStreamPolicy.giveUpAfterMs) {
+                        const seconds = Math.round((now - this.streamDeadSince) / 1000);
+                        const cause = lastStreamError ? `; last error: ${lastStreamError.message}` : '';
+                        fail(new ExecStreamLostError(`event stream to ${eventsUrl} kept failing for ${seconds}s without delivering events${cause}; ` +
+                            'the execution may no longer exist (instance deleted or record expired)'));
+                    }
+                },
+                onMessage: (message) => {
+                    this.streamDeadSince = 0;
+                    proofOfLifeThisCycle = true;
+                    lastStreamError = undefined;
+                    const data = typeof message.data === 'string' ? message.data : String(message.data ?? '');
+                    const eventType = message.event;
+                    if (eventType === 'command') {
+                        this.command.emit('data', data);
+                    }
+                    else if (eventType === 'stdout') {
+                        this.stdout.emit('data', data);
+                    }
+                    else if (eventType === 'stderr') {
+                        this.stderr.emit('data', data);
+                    }
+                    else if (eventType === 'testflight') {
+                        try {
+                            this.appStoreEvent = JSON.parse(data);
+                        }
+                        catch {
+                            // The wire event itself proves the server ran the App Store upload,
+                            // so never let a payload glitch look like a missing feature.
+                            this.appStoreEvent = { state: 'unknown' };
+                            this.log('warn', `SSE testflight event has invalid data: ${data}`);
+                        }
+                    }
+                    else if (eventType === 'playstore') {
+                        try {
+                            this.playstoreEvent = JSON.parse(data);
+                        }
+                        catch {
+                            // Same contract as the App Store upload event: its presence proves the server
+                            // ran the Play Store step, so a payload glitch must not
+                            // read as a missing feature.
+                            this.playstoreEvent = { state: 'unknown' };
+                            this.log('warn', `SSE playstore event has invalid data: ${data}`);
+                        }
+                    }
+                    else if (eventType === 'exitCode') {
+                        const exitCode = parseInt(data, 10);
+                        if (Number.isNaN(exitCode)) {
+                            this.log('warn', `SSE exitCode event has invalid data: ${data}`);
+                            return;
+                        }
+                        this.log('debug', `Execution completed via SSE: exitCode=${exitCode}`);
+                        succeed(exitCode);
+                    }
+                },
+            });
+            this.sseConnection = eventSource;
+            signal.addEventListener('abort', onAbort, { once: true });
         });
     }
 }
@@ -82832,31 +86148,24 @@ function exec_client_exec(request, options) {
 const folder_sync_watcher_noopLogger = (_level, _msg) => { };
 /**
  * Watch a folder tree for changes. Uses recursive watch when supported (macOS),
- * otherwise falls back to watching each directory. Debounced.
+ * otherwise falls back to watching each directory.
  *
  * Returns a handle that can be closed to stop watching.
  */
 async function watchFolderTree(opts) {
     const log = opts.log ?? folder_sync_watcher_noopLogger;
-    const debounceMs = 500;
     const rootPath = opts.rootPath;
     if (!external_fs_.existsSync(rootPath)) {
         throw new Error(`watchFolderTree root does not exist: ${rootPath}`);
     }
-    let timer;
-    const schedule = (reason) => {
-        if (timer)
-            clearTimeout(timer);
-        timer = setTimeout(() => opts.onChange(reason), debounceMs);
-    };
     const watcher = external_fs_.watch(rootPath, { recursive: true }, (_eventType, filename) => {
         if (!filename)
             return;
-        const relativePath = filename.split(external_path_.sep).join('/');
+        const relativePath = filename.split(external_path_namespaceObject.sep).join('/');
         if (opts.ignoreFn(relativePath)) {
             return;
         }
-        schedule(relativePath ? `change:${relativePath}` : 'change');
+        opts.onChange(relativePath ? `change:${relativePath}` : 'change');
     });
     log('debug', `watchFolderTree(recursive): ${rootPath}`);
     return { close: () => watcher.close() };
@@ -82866,6 +86175,20 @@ async function watchFolderTree(opts) {
 var external_stream_ = __nccwpck_require__(2203);
 // EXTERNAL MODULE: external "zlib"
 var external_zlib_ = __nccwpck_require__(3106);
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/internal/direct-instance-errors.mjs
+
+function directInstanceHttpError(operation, status, text, headers) {
+    const message = `${operation} failed: ${status}${text ? ` ${text}` : ''}`;
+    if (status === 404) {
+        return new NotFoundError(404, { message }, undefined, headers);
+    }
+    return Object.assign(new Error(message), { status, body: text });
+}
+/** Narrow an unknown error to a direct-instance HTTP error with the given status. */
+function isDirectInstanceHttpError(err, status) {
+    return err instanceof Error && err.status === status;
+}
+//# sourceMappingURL=direct-instance-errors.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/folder-sync.mjs
 
 
@@ -82875,6 +86198,11 @@ var external_zlib_ = __nccwpck_require__(3106);
 
 
 
+
+
+/** Full uploads at or above this size get an info-level notice so "sync is
+ * stuck" turns into "a GB-scale file is being uploaded". */
+const LARGE_UPLOAD_NOTICE_BYTES = 64 * 1024 * 1024;
 const folder_sync_noopLogger = (_level, _msg) => {
     // Intentionally empty: callers (e.g. ios-client.ts) should provide their own logger
     // to control verbosity and integrate with the SDK's logging setup.
@@ -83010,7 +86338,7 @@ async function httpFolderSyncBatch(opts, meta, payloadFiles, compression) {
     });
     const text = await res.text();
     if (!res.ok) {
-        throw new Error(`folder-sync http failed: ${res.status} ${text}`);
+        throw directInstanceHttpError('folder-sync http', res.status, text, res.headers);
     }
     return JSON.parse(text);
 }
@@ -83023,16 +86351,50 @@ async function sha256FileHex(filePath) {
         stream.on('end', () => resolve(hash.digest('hex')));
     });
 }
-async function walkFiles(root, ignoreFn) {
-    const rootResolved = external_path_.resolve(root);
+/**
+ * Validates a symlink's readlink target at sync time: it must be relative,
+ * backslash-free, and lexically resolve inside the sync root when joined
+ * with the link's directory (the daemon enforces the same policy on apply,
+ * so failing here is the same failure with a better message).
+ */
+function validateSymlinkTarget(rel, target) {
+    if (target.includes('\\')) {
+        throw new Error(`symlink ${rel} -> ${target} target contains a backslash, which the daemon rejects; ` +
+            'remove the link or pass --ignore to skip it');
+    }
+    const resolved = external_path_namespaceObject.posix.normalize(external_path_namespaceObject.posix.join(external_path_namespaceObject.posix.dirname(rel), target));
+    if (resolved === '.' || resolved === '..' || resolved.startsWith('../')) {
+        throw new Error(`symlink ${rel} -> ${target} points outside the sync root; ` +
+            'run the sync from the repo root that contains the target, remove the link, ' +
+            'or pass --ignore to skip it');
+    }
+}
+async function walkFiles(root, ignoreFn, syncSymlinks, log) {
+    const rootResolved = external_path_namespaceObject.resolve(root);
+    const rootStat = await external_fs_.promises.stat(rootResolved);
+    if (rootStat.isFile()) {
+        const rel = external_path_namespaceObject.basename(rootResolved);
+        if (ignoreFn(rel)) {
+            return [];
+        }
+        return [
+            {
+                path: rel,
+                size: rootStat.size,
+                sha256: await sha256FileHex(rootResolved),
+                absPath: rootResolved,
+                mode: rootStat.mode & 0o7777,
+            },
+        ];
+    }
     const out = [];
     const stack = [rootResolved];
     while (stack.length) {
         const dir = stack.pop();
         const entries = await external_fs_.promises.readdir(dir, { withFileTypes: true });
         for (const ent of entries) {
-            const abs = external_path_.join(dir, ent.name);
-            const rel = external_path_.relative(rootResolved, abs).split(external_path_.sep).join('/');
+            const abs = external_path_namespaceObject.join(dir, ent.name);
+            const rel = external_path_namespaceObject.relative(rootResolved, abs).split(external_path_namespaceObject.sep).join('/');
             if (ent.isDirectory()) {
                 // For directories, check with trailing slash
                 const relDir = rel + '/';
@@ -83040,6 +86402,38 @@ async function walkFiles(root, ignoreFn) {
                 if (ignoreFn(relDir))
                     continue;
                 stack.push(abs);
+                continue;
+            }
+            if (ent.isSymbolicLink()) {
+                if (!syncSymlinks)
+                    continue;
+                // Symlinks ship as link entries with the literal target: a
+                // symlinked directory arrives here too and is sent as a link, not
+                // traversed (git semantics). The target string is the content.
+                // Probe both forms: a symlink named e.g. `Pods` or `build` may point
+                // at a directory, so directory-only excludes (`Pods/`, `build/`)
+                // must match it and skip before validation rejects an out-of-root
+                // target.
+                if (ignoreFn(rel) || ignoreFn(rel + '/'))
+                    continue;
+                const target = (await external_fs_.promises.readlink(abs)).split(external_path_namespaceObject.sep).join('/');
+                // An absolute target can never resolve remotely and no sync root
+                // can contain it; skip it like pre-symlink clients did (with a
+                // warning) instead of failing a previously working sync.
+                if (external_path_namespaceObject.posix.isAbsolute(target) || external_path_namespaceObject.win32.isAbsolute(target)) {
+                    log?.('warn', `skipping symlink ${rel} -> ${target}: absolute targets cannot resolve remotely`);
+                    continue;
+                }
+                validateSymlinkTarget(rel, target);
+                const sha256 = external_crypto_.createHash('sha256').update(target).digest('hex');
+                out.push({
+                    path: rel,
+                    size: Buffer.byteLength(target),
+                    sha256,
+                    absPath: abs,
+                    mode: 0,
+                    linkTarget: target,
+                });
                 continue;
             }
             if (!ent.isFile())
@@ -83057,99 +86451,258 @@ async function walkFiles(root, ignoreFn) {
     out.sort((a, b) => a.path.localeCompare(b.path));
     return out;
 }
-let xdelta3WasmReady = null;
-async function loadXdelta3Wasm() {
-    if (!xdelta3WasmReady) {
-        xdelta3WasmReady = (async () => {
+async function collectAdditionalFiles(additionalFiles) {
+    if (!additionalFiles || additionalFiles.length === 0) {
+        return [];
+    }
+    const out = [];
+    for (const additionalFile of additionalFiles) {
+        // Canonicalize user-supplied remote paths ("./netrc" -> "netrc") so the
+        // manifest key matches what the daemon applies and echoes in needFull.
+        const remotePath = external_path_namespaceObject.posix.normalize(additionalFile.remotePath);
+        const absPath = external_path_namespaceObject.resolve(additionalFile.localPath);
+        const st = await external_fs_.promises.stat(absPath);
+        if (!st.isFile()) {
+            throw new Error(`additional file localPath must be a file: ${additionalFile.localPath}`);
+        }
+        const sha256 = await sha256FileHex(absPath);
+        out.push({
+            path: remotePath,
+            size: st.size,
+            sha256,
+            absPath,
+            mode: st.mode & 0o7777,
+        });
+    }
+    out.sort((a, b) => a.path.localeCompare(b.path));
+    return out;
+}
+let xdelta3StreamingReady = null;
+async function loadXdelta3Streaming() {
+    if (!xdelta3StreamingReady) {
+        xdelta3StreamingReady = (async () => {
             // Dynamic import so the WASM module is only loaded when sync is actually used.
             // Works in both CJS and ESM outputs emitted by tsc-multi.
-            const mod = (await __nccwpck_require__.e(/* import() */ 475).then(__nccwpck_require__.t.bind(__nccwpck_require__, 6475, 19)));
-            await mod.init();
-            return mod;
+            return (await __nccwpck_require__.e(/* import() */ 571).then(__nccwpck_require__.t.bind(__nccwpck_require__, 3571, 19)));
         })().catch((err) => {
             // Allow retry on a subsequent call if the first init failed.
-            xdelta3WasmReady = null;
+            xdelta3StreamingReady = null;
             throw err;
         });
     }
-    return await xdelta3WasmReady;
+    return await xdelta3StreamingReady;
+}
+async function* fileChunks(filePath) {
+    for await (const chunk of external_fs_.createReadStream(filePath, { highWaterMark: 1024 * 1024 })) {
+        if (chunk instanceof Uint8Array) {
+            yield chunk;
+        }
+        else {
+            yield Buffer.from(chunk);
+        }
+    }
+}
+const MIN_XDELTA_TARGET_BYTES = 64 * 1024;
+const WATCH_DEBOUNCE_MS = 500;
+function defaultMaxPatchBytes(targetSize) {
+    // Use the patch only when it is strictly smaller than 90% of the target file.
+    return Math.max(0, Math.ceil(targetSize * 0.9) - 1);
 }
 /**
  * Encode an xdelta3/VCDIFF patch for `target` relative to `basis` and write it
  * to `outPatch`. Returns the size of the resulting patch in bytes.
  *
  * If the encoder would produce a patch larger than `maxPatchBytes`, it short-
- * circuits with ENOSPC and this function returns -1 without writing a file, so
+ * circuits and this function returns -1 without writing a file, so
  * callers can fall back to a full upload cheaply.
  */
 async function encodeXdelta3Patch(basis, target, outPatch, maxPatchBytes) {
-    const wasm = await loadXdelta3Wasm();
-    const [basisBuf, targetBuf] = await Promise.all([
-        external_fs_.promises.readFile(basis),
-        external_fs_.promises.readFile(target),
-    ]);
-    const basisBytes = new Uint8Array(basisBuf.buffer, basisBuf.byteOffset, basisBuf.byteLength);
-    const targetBytes = new Uint8Array(targetBuf.buffer, targetBuf.byteOffset, targetBuf.byteLength);
-    const res = wasm.xd3_encode_memory(targetBytes, basisBytes, maxPatchBytes, wasm.xd3_smatch_cfg.DEFAULT);
-    if (res.ret === wasm.WASI_ERRNO.ENOSPC) {
+    const xdelta3 = await loadXdelta3Streaming();
+    const basisHandle = await external_fs_.promises.open(basis, 'r');
+    const basisSize = (await basisHandle.stat()).size;
+    const output = external_fs_.createWriteStream(outPatch);
+    let bytesWritten = 0;
+    let exceededLimit = false;
+    const source = {
+        size: basisSize,
+        read: async (offset, into) => {
+            const { bytesRead } = await basisHandle.read(into, 0, into.byteLength, offset);
+            return bytesRead;
+        },
+    };
+    try {
+        for await (const chunk of xdelta3.encode(fileChunks(target), source)) {
+            bytesWritten += chunk.byteLength;
+            if (bytesWritten > maxPatchBytes) {
+                exceededLimit = true;
+                break;
+            }
+            if (!output.write(chunk)) {
+                await (0,external_events_.once)(output, 'drain');
+            }
+        }
+        output.end();
+        await (0,external_events_.once)(output, 'finish');
+    }
+    catch (err) {
+        output.destroy();
+        await external_fs_.promises.rm(outPatch, { force: true });
+        throw err;
+    }
+    finally {
+        await basisHandle.close();
+    }
+    if (exceededLimit) {
+        await external_fs_.promises.rm(outPatch, { force: true });
         return -1;
     }
-    if (res.ret !== 0) {
-        throw new Error(`xdelta3 encode failed: ${res.str} (code=${res.ret})`);
-    }
-    await external_fs_.promises.writeFile(outPatch, res.output);
-    return res.output.byteLength;
+    return bytesWritten;
 }
-async function cachePut(cacheRoot, relPath, srcFile) {
-    const dst = external_path_.join(cacheRoot, relPath.split('/').join(external_path_.sep));
-    await external_fs_.promises.mkdir(external_path_.dirname(dst), { recursive: true });
+async function cachePut(cacheRoot, relPath, srcFile, linkTarget, checkedDirs) {
+    const segments = relPath.split('/');
+    const dst = external_path_namespaceObject.join(cacheRoot, segments.join(external_path_namespaceObject.sep));
+    // Remove any ancestor that is not a real directory before mkdir/write: a
+    // path that previously synced as a symlink (or a regular file that became
+    // a directory) leaves a stale cache inode, and writing children through a
+    // symlink would corrupt the link target's cached entries while mkdir over
+    // a file throws after the server already applied. Only relevant when
+    // symlink sync is on; the caller passes checkedDirs (which also memoizes
+    // ancestors already confirmed real, so the sorted walk skips shared
+    // prefixes) then and omits it otherwise to skip the sweep entirely.
+    if (checkedDirs) {
+        let ancestor = cacheRoot;
+        for (let i = 0; i < segments.length - 1; i++) {
+            ancestor = external_path_namespaceObject.join(ancestor, segments[i]);
+            if (checkedDirs.has(ancestor))
+                continue;
+            const ast = await external_fs_.promises.lstat(ancestor).catch(() => null);
+            if (ast && !ast.isDirectory()) {
+                await external_fs_.promises.rm(ancestor, { recursive: true, force: true });
+            }
+            else if (ast) {
+                checkedDirs.add(ancestor);
+            }
+        }
+    }
+    await external_fs_.promises.mkdir(external_path_namespaceObject.dirname(dst), { recursive: true });
+    // Replace the destination inode when its type doesn't match what we're
+    // writing: a stale symlink (copyFile would follow it) or a stale directory
+    // (copyFile onto a dir throws EISDIR) left by a since-changed path.
+    const st = await external_fs_.promises.lstat(dst).catch(() => null);
+    if (st && (st.isSymbolicLink() || st.isDirectory() || linkTarget !== undefined)) {
+        await external_fs_.promises.rm(dst, { recursive: true, force: true });
+    }
+    if (linkTarget !== undefined) {
+        await external_fs_.promises.symlink(linkTarget, dst);
+        return;
+    }
     await external_fs_.promises.copyFile(srcFile, dst);
 }
 function cacheGet(cacheRoot, relPath) {
-    return external_path_.join(cacheRoot, relPath.split('/').join(external_path_.sep));
+    return external_path_namespaceObject.join(cacheRoot, relPath.split('/').join(external_path_namespaceObject.sep));
 }
 async function folder_sync_syncFolder(localFolderPath, opts) {
     const log = (level, msg) => {
         (opts.log ?? folder_sync_noopLogger)(level, `syncFolder: ${msg}`);
     };
     log('debug', `setup ${localFolderPath} watch=${opts.watch} basisCacheDir=${opts.basisCacheDir}`);
-    if (!opts.watch) {
-        const result = await syncFolderOnce(localFolderPath, opts);
+    const syncOnce = async (reason) => {
+        const start = nowMs();
+        const result = await syncFolderOnce(localFolderPath, opts, reason);
+        opts.onSyncComplete?.({
+            bytesSent: result.bytesSent ?? 0,
+            durationMs: nowMs() - start,
+            ...(result.installedAppPath !== undefined ? { installedAppPath: result.installedAppPath } : {}),
+            ...(result.installedBundleId !== undefined ? { installedBundleId: result.installedBundleId } : {}),
+        });
         return result;
+    };
+    if (!opts.watch) {
+        return await syncOnce();
     }
     // Initial sync, then watch for changes and re-run sync in the background.
-    const first = await syncFolderOnce(localFolderPath, opts, 'startup');
+    const first = await syncOnce('startup');
     let inFlight = false;
     let queued = false;
+    let closed = false;
+    let debounceTimer;
+    let activeRun;
     const run = async (reason) => {
+        inFlight = true;
+        try {
+            await syncOnce(reason);
+        }
+        finally {
+            inFlight = false;
+            if (queued && !closed) {
+                queued = false;
+                startRun('queued-changes');
+            }
+        }
+    };
+    const startRun = (reason) => {
+        if (closed) {
+            return;
+        }
         if (inFlight) {
             queued = true;
             return;
         }
-        inFlight = true;
-        try {
-            await syncFolderOnce(localFolderPath, opts, reason);
-        }
-        finally {
-            inFlight = false;
-            if (queued) {
-                queued = false;
-                void run('queued-changes');
+        const promise = run(reason).catch((err) => {
+            log('error', `syncFolder: watch sync failed: ${err instanceof Error ? err.message : String(err)}`);
+        });
+        activeRun = promise;
+        void promise.finally(() => {
+            if (activeRun === promise) {
+                activeRun = undefined;
             }
-        }
+        });
     };
-    const watcher = await watchFolderTree({
-        rootPath: localFolderPath,
-        log,
-        ignoreFn: opts.ignoreFn,
-        onChange: (reason) => {
-            void run(reason);
-        },
-    });
+    const schedule = (reason) => {
+        if (closed) {
+            return;
+        }
+        if (debounceTimer) {
+            clearTimeout(debounceTimer);
+        }
+        debounceTimer = setTimeout(() => {
+            debounceTimer = undefined;
+            startRun(reason);
+        }, WATCH_DEBOUNCE_MS);
+    };
+    const st = await external_fs_.promises.stat(localFolderPath);
+    let watcher;
+    if (st.isFile()) {
+        const watchedFile = external_path_namespaceObject.basename(localFolderPath);
+        const parent = external_path_namespaceObject.dirname(localFolderPath);
+        const fsWatcher = external_fs_.watch(parent, (_eventType, filename) => {
+            if (!filename || filename.toString() !== watchedFile)
+                return;
+            schedule(`change:${watchedFile}`);
+        });
+        watcher = { close: () => fsWatcher.close() };
+    }
+    else {
+        watcher = await watchFolderTree({
+            rootPath: localFolderPath,
+            log,
+            ignoreFn: opts.ignoreFn,
+            onChange: (reason) => {
+                schedule(reason);
+            },
+        });
+    }
     return {
         ...first,
-        stopWatching: () => {
+        stopWatching: async () => {
+            closed = true;
+            queued = false;
+            if (debounceTimer) {
+                clearTimeout(debounceTimer);
+                debounceTimer = undefined;
+            }
             watcher.close();
+            await activeRun;
         },
     };
 }
@@ -83157,12 +86710,13 @@ async function syncFolderOnce(localFolderPath, opts, reason, attempt = 0) {
     const totalStart = nowMs();
     const log = opts.log ?? folder_sync_noopLogger;
     const slog = (level, msg) => log(level, `syncFolder: ${msg}`);
-    const maxPatchBytes = opts.maxPatchBytes ?? 4 * 1024 * 1024;
-    const files = await walkFiles(localFolderPath, opts.ignoreFn);
-    const fileMap = new Map(files.map((f) => [f.path, f]));
+    const files = await walkFiles(localFolderPath, opts.ignoreFn, opts.syncSymlinks ?? false, slog);
+    const additionalFiles = await collectAdditionalFiles(opts.additionalFiles);
+    const allFiles = [...files, ...additionalFiles].sort((a, b) => a.path.localeCompare(b.path));
+    const fileMap = new Map(allFiles.map((f) => [f.path, f]));
     const syncId = genId('sync');
-    const rootName = external_path_.basename(external_path_.resolve(localFolderPath));
-    const preferredCompression = external_zlib_.createZstdCompress ? 'zstd' : 'gzip';
+    const rootName = external_path_namespaceObject.basename(external_path_namespaceObject.resolve(localFolderPath));
+    const preferredCompression = opts.compression ?? (external_zlib_.createZstdCompress ? 'zstd' : 'gzip');
     await external_fs_.promises.mkdir(opts.basisCacheDir, { recursive: true });
     // Track how many bytes we actually transmit to the server (single HTTP request).
     let bytesSentFull = 0;
@@ -83170,11 +86724,30 @@ async function syncFolderOnce(localFolderPath, opts, reason, attempt = 0) {
     let httpSendMsTotal = 0;
     let deltaEncodeMsTotal = 0;
     // Build payload list by comparing against local basis cache (single-flight/watch assumes server matches cache).
+    // lstat, never stat/existsSync: those follow symlinks and misreport a
+    // basis symlink (dangling or pointing at another cached file) as the
+    // file itself.
     const encodeLimit = concurrencyLimit();
     const changed = [];
-    for (const f of files) {
+    for (const f of allFiles) {
         const basisPath = cacheGet(opts.basisCacheDir, f.path);
-        if (!external_fs_.existsSync(basisPath)) {
+        const basisStat = await external_fs_.promises.lstat(basisPath).catch(() => null);
+        if (!basisStat) {
+            changed.push(f);
+            continue;
+        }
+        if (f.linkTarget !== undefined) {
+            if (!basisStat.isSymbolicLink()) {
+                changed.push(f);
+                continue;
+            }
+            const basisTarget = (await external_fs_.promises.readlink(basisPath)).split(external_path_namespaceObject.sep).join('/');
+            if (basisTarget !== f.linkTarget) {
+                changed.push(f);
+            }
+            continue;
+        }
+        if (!basisStat.isFile()) {
             changed.push(f);
             continue;
         }
@@ -83183,18 +86756,24 @@ async function syncFolderOnce(localFolderPath, opts, reason, attempt = 0) {
             changed.push(f);
         }
     }
-    const encodedPayloads = await mapLimit(changed, encodeLimit, async (f) => {
+    // Symlink entries travel in the manifest only, with no payloads.
+    const changedFiles = changed.filter((f) => f.linkTarget === undefined);
+    // Grows in the needFull retry below; sized here so the summary counts
+    // every path that actually shipped this sync.
+    const changedPaths = new Set(changed.map((f) => f.path));
+    const encodedPayloads = await mapLimit(changedFiles, encodeLimit, async (f) => {
         const basisPath = cacheGet(opts.basisCacheDir, f.path);
-        if (external_fs_.existsSync(basisPath)) {
+        const basisStat = f.size >= MIN_XDELTA_TARGET_BYTES ? await external_fs_.promises.lstat(basisPath).catch(() => null) : null;
+        if (basisStat?.isFile()) {
             const basisSha = await sha256FileHex(basisPath);
-            const tmpDir = await external_fs_.promises.mkdtemp(external_path_.join(external_os_namespaceObject.tmpdir(), 'limulator-xdelta3-'));
-            const patchPath = external_path_.join(tmpDir, 'patch.xdelta3');
+            const tmpDir = await external_fs_.promises.mkdtemp(external_path_namespaceObject.join(external_os_namespaceObject.tmpdir(), 'limulator-xdelta3-'));
+            const patchPath = external_path_namespaceObject.join(tmpDir, 'patch.xdelta3');
             const encodeStart = nowMs();
-            const patchSize = await encodeXdelta3Patch(basisPath, f.absPath, patchPath, maxPatchBytes);
+            const patchSize = await encodeXdelta3Patch(basisPath, f.absPath, patchPath, defaultMaxPatchBytes(f.size));
             const encodeMs = nowMs() - encodeStart;
             deltaEncodeMsTotal += encodeMs;
             if (patchSize >= 0) {
-                slog('debug', `delta(file): ${external_path_.posix.basename(f.path)} patchSize=${patchSize} encode=${fmtMs(encodeMs)}`);
+                slog('debug', `delta(file): ${external_path_namespaceObject.posix.basename(f.path)} patchSize=${patchSize} encode=${fmtMs(encodeMs)}`);
                 bytesSentDelta += patchSize;
                 return {
                     payload: {
@@ -83217,9 +86796,17 @@ async function syncFolderOnce(localFolderPath, opts, reason, attempt = 0) {
             }
         }
         slog('debug', `full(file): ${f.path} size=${f.size}`);
+        if (f.size >= LARGE_UPLOAD_NOTICE_BYTES) {
+            slog('debug', `uploading large file ${f.path} (${fmtBytes(f.size)})`);
+        }
         bytesSentFull += f.size;
         return {
-            payload: { kind: 'full', path: f.path, targetSha256: f.sha256.toLowerCase(), length: f.size },
+            payload: {
+                kind: 'full',
+                path: f.path,
+                targetSha256: f.sha256.toLowerCase(),
+                length: f.size,
+            },
             filePath: f.absPath,
         };
     });
@@ -83228,12 +86815,18 @@ async function syncFolderOnce(localFolderPath, opts, reason, attempt = 0) {
         rootName,
         install: opts.install,
         ...(opts.launchMode ? { launchMode: opts.launchMode } : {}),
-        files: files.map((f) => ({ path: f.path, size: f.size, sha256: f.sha256.toLowerCase(), mode: f.mode })),
+        files: allFiles.map((f) => ({
+            path: f.path,
+            size: f.size,
+            sha256: f.sha256.toLowerCase(),
+            // Symlink entries carry the target; regular files carry the mode bits.
+            ...(f.linkTarget !== undefined ? { link: f.linkTarget } : { mode: f.mode }),
+        })),
         payloads: encodedPayloads.map((p) => p.payload),
     };
     const hasDelta = encodedPayloads.some((p) => p.payload.kind === 'delta');
-    const compression = hasDelta ? 'identity' : preferredCompression;
-    slog('debug', `sync started files=${files.length}${reason ? ` reason=${reason}` : ''} compression=${compression}`);
+    const compression = opts.compression ?? (hasDelta ? 'identity' : preferredCompression);
+    slog('debug', `sync started files=${allFiles.length}${reason ? ` reason=${reason}` : ''} compression=${compression}`);
     const sendStart = nowMs();
     let resp;
     try {
@@ -83250,11 +86843,28 @@ async function syncFolderOnce(localFolderPath, opts, reason, attempt = 0) {
     // Retry once if server needs full for some paths (basis mismatch).
     if (!resp.ok && resp.needFull && resp.needFull.length > 0) {
         const need = new Set(resp.needFull);
+        // A daemon that predates symlink support json-drops the `link` field and
+        // asks for these entries as full files. Streaming absPath would FOLLOW
+        // the link and silently materialize target content remotely, so fail loud
+        // instead. (New daemons never put symlink entries in needFull.)
+        const needFullLinks = [...need].filter((p) => fileMap.get(p)?.linkTarget !== undefined);
+        if (needFullLinks.length > 0) {
+            throw new Error("this instance's build daemon does not support symlinks yet (needs an updated limbuild); " +
+                `recreate the instance or retry later. Paths: ${needFullLinks.join(', ')}`);
+        }
         const retryPayloads = [];
         for (const p of need) {
             const entry = fileMap.get(p);
             if (!entry)
                 continue;
+            // The retry uploads real bytes: count them (and surface large files)
+            // exactly like first-pass fulls, or a fresh-daemon resync of a warm
+            // cache reports "sent=0B" while gigabytes upload.
+            if (entry.size >= LARGE_UPLOAD_NOTICE_BYTES) {
+                slog('debug', `uploading large file ${entry.path} (${fmtBytes(entry.size)})`);
+            }
+            bytesSentFull += entry.size;
+            changedPaths.add(entry.path);
             retryPayloads.push({
                 payload: {
                     kind: 'full',
@@ -83266,14 +86876,14 @@ async function syncFolderOnce(localFolderPath, opts, reason, attempt = 0) {
             });
         }
         if (retryPayloads.length > 0) {
-            slog('warn', `server requested full for ${retryPayloads.length} files; retrying once`);
+            slog('debug', `daemon requested a full upload for ${retryPayloads.length} files (no matching basis); retrying once`);
             const retryMeta = {
                 ...meta,
                 id: genId('sync'),
                 payloads: retryPayloads.map((p) => p.payload),
             };
             const retryStart = nowMs();
-            resp = await httpFolderSyncBatch(opts, retryMeta, retryPayloads.map((p) => ({ filePath: p.filePath })), preferredCompression);
+            resp = await httpFolderSyncBatch(opts, retryMeta, retryPayloads.map((p) => ({ filePath: p.filePath })), opts.compression ?? preferredCompression);
             httpSendMsTotal += nowMs() - retryStart;
         }
     }
@@ -83295,8 +86905,9 @@ async function syncFolderOnce(localFolderPath, opts, reason, attempt = 0) {
     }
     const tookMs = nowMs() - totalStart;
     const totalBytes = bytesSentFull + bytesSentDelta;
-    slog('debug', `sync finished files=${files.length} sent=${fmtBytes(totalBytes)} syncWork=${fmtMs(syncWorkMs)} total=${fmtMs(tookMs)}`);
-    const out = {};
+    slog('debug', `sync complete: files=${allFiles.length} changed=${changedPaths.size} sent=${fmtBytes(totalBytes)} in ${fmtMs(tookMs)}`);
+    slog('debug', `sync timing syncWork=${fmtMs(syncWorkMs)} total=${fmtMs(tookMs)}`);
+    const out = { bytesSent: totalBytes };
     if (resp.installedAppPath) {
         out.installedAppPath = resp.installedAppPath;
     }
@@ -83304,46 +86915,179 @@ async function syncFolderOnce(localFolderPath, opts, reason, attempt = 0) {
         out.installedBundleId = resp.bundleId;
     }
     // Update local cache optimistically: after a successful sync, cache reflects current local tree.
-    for (const f of files) {
-        await cachePut(opts.basisCacheDir, f.path, f.absPath);
+    // The stale-symlink-ancestor sweep only matters when symlink sync is on
+    // (otherwise the cache never holds a symlink); checkedDirs memoizes ancestors
+    // across the sorted walk.
+    const checkedDirs = opts.syncSymlinks ? new Set() : undefined;
+    for (const f of allFiles) {
+        await cachePut(opts.basisCacheDir, f.path, f.absPath, f.linkTarget, checkedDirs);
     }
     return out;
 }
 //# sourceMappingURL=folder-sync.mjs.map
+// EXTERNAL MODULE: external "util"
+var external_util_ = __nccwpck_require__(9023);
 // EXTERNAL MODULE: ./node_modules/ignore/index.js
 var ignore = __nccwpck_require__(298);
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/folder-sync-ignore.mjs
 
 
 
+
+
+const execFileAsync = (0,external_util_.promisify)(external_child_process_namespaceObject.execFile);
 function normalizeRelativePath(relativePath) {
     return relativePath
-        .split(external_path_.sep)
+        .split(external_path_namespaceObject.sep)
         .join('/')
         .replace(/^\.\/+/, '')
         .replace(/\/+/g, '/');
 }
-async function folder_sync_ignore_createIgnoreFn(rootDir, options) {
-    const rootResolved = external_path_.resolve(rootDir);
-    const ig = ignore();
-    const gitignorePath = external_path_.join(rootResolved, '.gitignore');
+// Linear-time replacement for `.replace(/\/+$/, '')`: that regex backtracks
+// quadratically on long runs of '/' (flagged by CodeQL as polynomial ReDoS).
+function stripTrailingSlashes(s) {
+    let end = s.length;
+    while (end > 0 && s[end - 1] === '/')
+        end--;
+    return end === s.length ? s : s.slice(0, end);
+}
+async function getGitTrackedSets(rootDir) {
     try {
-        const content = await external_fs_.promises.readFile(gitignorePath, 'utf-8');
-        ig.add(content);
+        const { stdout } = await execFileAsync('git', ['ls-files', '-z'], {
+            cwd: rootDir,
+            maxBuffer: 256 * 1024 * 1024,
+        });
+        const tracked = new Set();
+        const prefixes = new Set();
+        for (const file of stdout.split('\0')) {
+            if (!file)
+                continue;
+            tracked.add(file);
+            let idx = file.lastIndexOf('/');
+            while (idx > 0) {
+                prefixes.add(file.substring(0, idx));
+                idx = file.lastIndexOf('/', idx - 1);
+            }
+        }
+        return { tracked, prefixes };
     }
     catch {
-        // No .gitignore file, return empty ignore instance
+        return null;
     }
-    const basisCacheRelative = normalizeRelativePath(external_path_.relative(rootResolved, options.basisCacheDir)).replace(/\/+$/, '');
+}
+// Root-anchored (top-level only) default excludes; nested build junk is the
+// project's own nested .gitignore's job. xcuserdata/.dSYM below are any-depth.
+const XCODE_DEFAULT_EXCLUDE_PREFIXES = [
+    'build/',
+    '.build/',
+    'DerivedData/',
+    'Index.noindex/',
+    'ModuleCache.noindex/',
+    '.index-build/',
+    '.swiftpm/',
+    'Pods/',
+    'Carthage/Build/',
+];
+/**
+ * Builds the layered sync ignore predicate. First decisive answer wins:
+ *
+ *  1. The basis cache: excluded, never overridable.
+ *  2. User include (--include): explicit intent beats every other exclusion.
+ *  3. `.git` and `.DS_Store`.
+ *  4. Default Xcode/dependency excludes (when xcodeDefaults is set).
+ *  5. Built-in force-include: `*.xcconfig` (gitignored xcconfigs are still
+ *     required to reproduce the build remotely). Gitignored projects are NOT
+ *     force-included: limbuild regenerates them from project.yml, and
+ *     exact-version holdouts force-sync theirs with `--include`.
+ *  6. `.gitignore` chain: the root file, plus nested ones with git semantics
+ *     when xcodeDefaults is set (rules bind relative to their containing
+ *     directory, deeper files override shallower ones). Only a decisive
+ *     *exclude* short-circuits; a negation re-include defers to layer 7.
+ *     Directory pruning in the walk means only layers 2 and 5 can reach a
+ *     file whose parent directory is gitignore-excluded, and only when the
+ *     predicate matches the pruned parent directory paths too.
+ *  7. User ignore (--ignore).
+ */
+async function folder_sync_ignore_createIgnoreFn(rootDir, options) {
+    const rootResolved = external_path_namespaceObject.resolve(rootDir);
+    // Per-directory .gitignore instances, lazily loaded; key is the dir path
+    // relative to the root ('' = root), value null when the dir has none.
+    // ignorecase: false matches git's default semantics. The package defaults to true,
+    // which silently drops e.g. `Vendor/` when .gitignore says `vendor/` (Ruby convention).
+    // allowRelativePaths: true so a `../`-style path doesn't throw mid-sync — treat it as
+    // "not ignored" and let it through, since the cost of dropping a needed file is higher
+    // than including an unexpected one.
+    const dirIgnores = new Map();
+    const gitignoreFor = (dirRel) => {
+        let ig = dirIgnores.get(dirRel);
+        if (ig !== undefined)
+            return ig;
+        try {
+            const content = external_fs_.readFileSync(external_path_namespaceObject.join(rootResolved, dirRel.split('/').join(external_path_namespaceObject.sep), '.gitignore'), 'utf-8');
+            ig = ignore({ ignorecase: false, allowRelativePaths: true }).add(content);
+        }
+        catch {
+            ig = null;
+        }
+        dirIgnores.set(dirRel, ig);
+        return ig;
+    };
+    // xcodeDefaults selects "Xcode project sync mode": besides the default junk
+    // excludes it also enables nested-.gitignore honoring and the project-file
+    // force-includes below. Callers that don't set it (e.g. the app-bundle
+    // install sync) keep the legacy behavior: root-only .gitignore and no
+    // project force-includes, so a build artifact isn't reshaped by gitignore
+    // files or Xcode-specific rules that happen to sit inside it.
+    const nestedGitignore = options.nestedGitignore ?? !!options.xcodeDefaults;
+    // Evaluates the .gitignore chain for a path (trailing slash preserved so
+    // dir-only rules like `build/` match the directory itself). Files are
+    // consulted root-to-deepest; the last decisive match wins, so deeper
+    // files naturally override shallower ones. When nestedGitignore is off,
+    // only the root .gitignore is consulted.
+    const gitignoreDecision = (testPath) => {
+        const withoutTrailingSlash = stripTrailingSlashes(testPath);
+        const trailingSlash = testPath.endsWith('/') ? '/' : '';
+        const parts = withoutTrailingSlash.split('/');
+        let decision;
+        const depth = nestedGitignore ? parts.length : 1;
+        for (let i = 0; i < depth; i++) {
+            const ig = gitignoreFor(parts.slice(0, i).join('/'));
+            if (!ig)
+                continue;
+            const result = ig.test(parts.slice(i).join('/') + trailingSlash);
+            if (result.ignored || result.unignored) {
+                decision = { ignored: result.ignored };
+                const rule = result.rule?.pattern;
+                if (rule !== undefined)
+                    decision.rule = rule;
+            }
+        }
+        return decision;
+    };
+    const basisCacheRelative = stripTrailingSlashes(normalizeRelativePath(external_path_namespaceObject.relative(rootResolved, options.basisCacheDir)));
     const shouldIgnoreBasisCache = basisCacheRelative &&
         basisCacheRelative !== '.' &&
         basisCacheRelative !== '..' &&
         !basisCacheRelative.startsWith('../');
+    const trackedSets = await getGitTrackedSets(rootResolved);
+    const log = options.log;
+    // Dedupe by .gitignore rule so a single bad rule doesn't spam the log per matched file.
+    const warnedRules = new Set();
     return (relativePath) => {
         const normalized = normalizeRelativePath(relativePath);
         if (!normalized)
             return false;
-        const withoutTrailingSlash = normalized.replace(/\/+$/, '');
+        const withoutTrailingSlash = stripTrailingSlashes(normalized);
+        // 1. The basis cache must not sync itself, even when --include matches.
+        if (shouldIgnoreBasisCache &&
+            (withoutTrailingSlash === basisCacheRelative ||
+                withoutTrailingSlash.startsWith(`${basisCacheRelative}/`))) {
+            return true;
+        }
+        // 2. User include.
+        if (options.include?.(normalized))
+            return false;
+        // 3. Built-in excludes.
         if (withoutTrailingSlash === '.git' ||
             withoutTrailingSlash.startsWith('.git/') ||
             withoutTrailingSlash.endsWith('/.git') ||
@@ -83352,21 +87096,1305 @@ async function folder_sync_ignore_createIgnoreFn(rootDir, options) {
             withoutTrailingSlash.endsWith('/.DS_Store')) {
             return true;
         }
-        if (shouldIgnoreBasisCache &&
-            (withoutTrailingSlash === basisCacheRelative ||
-                withoutTrailingSlash.startsWith(`${basisCacheRelative}/`))) {
-            return true;
+        // 4. Default Xcode/dependency excludes.
+        if (options.xcodeDefaults) {
+            for (const prefix of XCODE_DEFAULT_EXCLUDE_PREFIXES) {
+                if (normalized.startsWith(prefix))
+                    return true;
+            }
+            if (normalized.includes('/xcuserdata/') || normalized.includes('.dSYM/'))
+                return true;
         }
+        // 5. Built-in force-include: gitignored xcconfigs are still required to
+        // reproduce the build remotely. Gitignored .xcodeproj bundles are NOT
+        // force-included: limbuild regenerates them from project.yml, and
+        // exact-version holdouts force-sync theirs with --include.
         if (withoutTrailingSlash.endsWith('.xcconfig'))
             return false;
-        if (ig.ignores(normalized))
+        // 6. The .gitignore chain. Only a decisive *exclude* short-circuits; a
+        // negation re-include (decision.ignored === false) still falls through to
+        // the user --ignore layer, matching the pre-restructure precedence where
+        // gitignore never overrode --ignore for a re-included path.
+        const decision = gitignoreDecision(normalized);
+        if (decision?.ignored) {
+            if (trackedSets &&
+                (trackedSets.tracked.has(withoutTrailingSlash) || trackedSets.prefixes.has(withoutTrailingSlash))) {
+                const rule = decision.rule ?? '<unknown>';
+                if (!warnedRules.has(rule)) {
+                    warnedRules.add(rule);
+                    const msg = `.gitignore rule '${rule}' is dropping '${withoutTrailingSlash}', which is tracked in git. The remote build will not see this path. Remove or scope the rule, or pass --include, if you need it synced.`;
+                    if (log) {
+                        log('warn', msg);
+                    }
+                    else {
+                        console.warn('[FolderSync]', msg);
+                    }
+                }
+            }
             return true;
+        }
+        // 7. User ignore.
         if (options.additional?.(normalized))
             return true;
         return false;
     };
 }
 //# sourceMappingURL=folder-sync-ignore.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/resources/daemon-client-shared.mjs
+// Helpers and platform-neutral types shared by the per-instance build-daemon
+// clients (xcode, gradle).
+
+
+
+/**
+ * Derives the client-side folder-sync cache location for a local project.
+ * The key format is a compatibility contract: changing it orphans every
+ * user's existing basis cache, so both daemon clients must share this one
+ * derivation.
+ */
+function deriveBasisCache(localCodePath, override) {
+    const resolvedPath = external_path_namespaceObject.resolve(localCodePath);
+    const folderName = external_path_namespaceObject.basename(resolvedPath);
+    const hash = external_crypto_.createHash('sha1').update(resolvedPath).digest('hex').slice(0, 8);
+    const cacheKey = `limsync-cache-${folderName}-${hash}`;
+    return { cacheKey, basisCacheDir: override ?? external_path_namespaceObject.join(external_os_namespaceObject.tmpdir(), cacheKey) };
+}
+/**
+ * Mints presigned upload/download URLs for a named asset via assets.getOrCreate,
+ * wrapping failures with the asset name (and the original error as cause).
+ */
+function mintAssetUploadUrls(assets, name, ttl, uploadOptions) {
+    return assets.getOrCreate({ name, ...(ttl && { ttl }), ...uploadOptions }).catch((err) => {
+        const message = `Failed to create upload URL for asset '${name}': ${err instanceof Error ? err.message : err}`;
+        // @ts-ignore - not all envs have native support for cause yet
+        throw new Error(message, { cause: err });
+    });
+}
+const logLevels = ['none', 'error', 'warn', 'info', 'debug'];
+function createDaemonLogger(prefix, logLevel) {
+    const threshold = logLevels.indexOf(logLevel);
+    const shouldLog = (level) => threshold >= logLevels.indexOf(level);
+    return (level, msg) => {
+        if (!shouldLog(level))
+            return;
+        if (level === 'error' || level === 'warn') {
+            console[level](prefix, msg);
+        }
+        else {
+            console.log(prefix, msg);
+        }
+    };
+}
+//# sourceMappingURL=daemon-client-shared.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/build-settings.mjs
+// Structural validation only. The server is authoritative on which build
+// settings are allowed (an allowlist of safe standard settings plus the
+// APP_CONFIG_* namespace), so the client checks only shape and size and lets
+// the server reject disallowed keys. This keeps the allowlist server-side, so
+// adding a setting does not require an SDK release.
+const buildSettingKeyPattern = /^[A-Z0-9_]+$/;
+const maxBuildSettingCount = 32;
+const maxBuildSettingValueBytes = 4096;
+const maxBuildSettingTotalBytes = 65536;
+function validateBuildSettings(settings) {
+    const entries = Object.entries(settings);
+    if (entries.length > maxBuildSettingCount) {
+        throw new Error(`too many build settings: got ${entries.length}, max ${maxBuildSettingCount}`);
+    }
+    let totalBytes = 0;
+    for (const [key, value] of entries) {
+        if (!buildSettingKeyPattern.test(key)) {
+            throw new Error(`invalid build setting key "${key}": keys must match ^[A-Z0-9_]+$`);
+        }
+        if (typeof value !== 'string') {
+            throw new Error(`invalid build setting value for "${key}": value must be a string`);
+        }
+        const valueBytes = Buffer.byteLength(value, 'utf8');
+        if (valueBytes > maxBuildSettingValueBytes) {
+            throw new Error(`build setting value for "${key}" is too large: got ${valueBytes} bytes, max ${maxBuildSettingValueBytes} bytes`);
+        }
+        totalBytes += Buffer.byteLength(key, 'utf8') + valueBytes;
+        if (totalBytes > maxBuildSettingTotalBytes) {
+            throw new Error(`build settings payload is too large: max ${maxBuildSettingTotalBytes} bytes`);
+        }
+    }
+}
+function parseBuildSettingEntries(entries) {
+    const settings = {};
+    for (const entry of entries) {
+        const separator = entry.indexOf('=');
+        if (separator <= 0) {
+            throw new Error(`invalid build setting "${entry}": expected KEY=VALUE`);
+        }
+        const key = entry.slice(0, separator).trim();
+        const value = entry.slice(separator + 1);
+        if (!key) {
+            throw new Error(`invalid build setting "${entry}": key is required`);
+        }
+        if (Object.prototype.hasOwnProperty.call(settings, key)) {
+            throw new Error(`duplicate build setting key "${key}"`);
+        }
+        settings[key] = value;
+    }
+    if (Object.keys(settings).length === 0) {
+        return undefined;
+    }
+    validateBuildSettings(settings);
+    return settings;
+}
+//# sourceMappingURL=build-settings.mjs.map
+// EXTERNAL MODULE: external "net"
+var external_net_ = __nccwpck_require__(9278);
+// EXTERNAL MODULE: ./node_modules/ws/lib/stream.js
+var stream = __nccwpck_require__(1650);
+// EXTERNAL MODULE: ./node_modules/ws/lib/extension.js
+var extension = __nccwpck_require__(1335);
+// EXTERNAL MODULE: ./node_modules/ws/lib/permessage-deflate.js
+var permessage_deflate = __nccwpck_require__(4376);
+// EXTERNAL MODULE: ./node_modules/ws/lib/receiver.js
+var receiver = __nccwpck_require__(893);
+// EXTERNAL MODULE: ./node_modules/ws/lib/sender.js
+var sender = __nccwpck_require__(7389);
+// EXTERNAL MODULE: ./node_modules/ws/lib/subprotocol.js
+var subprotocol = __nccwpck_require__(3332);
+// EXTERNAL MODULE: ./node_modules/ws/lib/websocket.js
+var websocket = __nccwpck_require__(6681);
+// EXTERNAL MODULE: ./node_modules/ws/lib/websocket-server.js
+var websocket_server = __nccwpck_require__(129);
+;// CONCATENATED MODULE: ./node_modules/ws/wrapper.mjs
+
+
+
+
+
+
+
+
+
+
+
+/* harmony default export */ const wrapper = ((/* unused pure expression or super */ null && (WebSocket)));
+
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/tunnel.mjs
+
+
+
+
+/**
+ * Starts a persistent TCP → WebSocket proxy.
+ *
+ * The function creates a local TCP server that listens on an ephemeral port on
+ * 127.0.0.1. When a TCP client connects, it forwards all traffic between that
+ * client and `remoteURL` through an authenticated WebSocket. The server remains
+ * active even after the client disconnects, allowing reconnection without
+ * recreating the tunnel.
+ *
+ * @param remoteURL Remote WebSocket endpoint (e.g. wss://example.com/instance)
+ * @param token     Bearer token sent as `Authorization` header
+ * @param hostname  Optional IP address to listen on. Default is 127.0.0.1
+ * @param port      Optional port number to listen on. Default is to ask Node.js
+ *                  to find an available non-privileged port.
+ * @param options   Optional reconnection configuration
+ */
+async function tunnel_startTcpTunnel(remoteURL, token, hostname, port, options) {
+    const mode = options?.mode ?? 'singleton';
+    if (mode === 'multiplexed') {
+        return startMultiplexedTcpTunnel(remoteURL, token, hostname, port, options);
+    }
+    return startSingletonTcpTunnel(remoteURL, token, hostname, port, options);
+}
+/**
+ * Starts a reverse TCP tunnel for client-first protocols.
+ *
+ * The remote endpoint accepts TCP connections near the simulator and sends them
+ * through `remoteURL` as multiplexed WebSocket frames. For each remote connID,
+ * this client opens a TCP connection to `localHost:localPort` after the first
+ * payload arrives, then pipes bytes in both directions.
+ */
+async function tunnel_startReverseTcpTunnel(remoteURL, token, options) {
+    tunnel_assertPort(options.localPort, 'localPort', 1, 65535);
+    const localHost = options.localHost ?? '127.0.0.1';
+    const localPort = options.localPort;
+    const logLevel = options.logLevel ?? 'info';
+    const maxConnections = options.maxConnections ?? 64;
+    const maxPendingBytesPerConnection = options.maxPendingBytesPerConnection ?? 16 * 1024 * 1024;
+    const maxBufferedBytes = options.maxBufferedBytes ?? 4 * 1024 * 1024;
+    // Hysteresis: resume well below the pause threshold to avoid flapping.
+    const resumeBelowBufferedBytes = maxBufferedBytes / 4;
+    const connectTimeoutMs = options.connectTimeoutMs ?? 10000;
+    const logger = {
+        debug: (...args) => {
+            if (logLevel === 'debug')
+                console.log('[ReverseTunnel]', ...args);
+        },
+        info: (...args) => {
+            if (logLevel === 'info' || logLevel === 'debug')
+                console.log('[ReverseTunnel]', ...args);
+        },
+        warn: (...args) => {
+            if (logLevel === 'warn' || logLevel === 'info' || logLevel === 'debug')
+                console.warn('[ReverseTunnel]', ...args);
+        },
+        error: (...args) => {
+            if (logLevel !== 'none')
+                console.error('[ReverseTunnel]', ...args);
+        },
+    };
+    return new Promise((resolve, reject) => {
+        const connections = new Map();
+        const connecting = new Set();
+        const pendingPerConn = new Map();
+        const pendingBytesPerConn = new Map();
+        const connectTimers = new Map();
+        const recentlyClosedConnIds = new Map();
+        const stateChangeCallbacks = new Set();
+        let ws;
+        let pingInterval;
+        let intentionalDisconnect = false;
+        let connectionState = 'connecting';
+        let hasResolved = false;
+        let remoteAddress;
+        // The WebSocket is shared by all connections, so backpressure is tunnel-wide.
+        let pausedForBackpressure = false;
+        const updateConnectionState = (newState) => {
+            if (connectionState !== newState) {
+                connectionState = newState;
+                logger.debug(`Connection state changed to: ${newState}`);
+                stateChangeCallbacks.forEach((callback) => {
+                    try {
+                        callback(newState);
+                    }
+                    catch (err) {
+                        logger.error('Error in connection state callback:', err);
+                    }
+                });
+            }
+        };
+        const sendCloseSignal = (connId) => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                // The drain check on completion keeps resume reachable even when the
+                // last frames in the queue are close signals rather than data.
+                ws.send(encodeConnectionHeader(connId), () => resumeIfDrained());
+            }
+        };
+        const pauseForBackpressure = () => {
+            if (pausedForBackpressure)
+                return;
+            pausedForBackpressure = true;
+            logger.debug('WebSocket send buffer full, pausing local reads');
+            for (const socket of connections.values()) {
+                if (!socket.destroyed)
+                    socket.pause();
+            }
+        };
+        // Called from ws.send completion callbacks. Sends and callbacks are 1:1
+        // and pausing happens after at least one send is queued, so the callback
+        // that observes a drained buffer is guaranteed to exist; no polling needed.
+        const resumeIfDrained = () => {
+            if (!pausedForBackpressure)
+                return;
+            if (!ws || ws.bufferedAmount >= resumeBelowBufferedBytes)
+                return;
+            pausedForBackpressure = false;
+            logger.debug('WebSocket send buffer drained, resuming local reads');
+            for (const socket of connections.values()) {
+                if (!socket.destroyed)
+                    socket.resume();
+            }
+        };
+        const markRecentlyClosed = (connId) => {
+            const existingTimer = recentlyClosedConnIds.get(connId);
+            if (existingTimer) {
+                clearTimeout(existingTimer);
+            }
+            const timer = setTimeout(() => {
+                recentlyClosedConnIds.delete(connId);
+            }, 30000);
+            timer.unref();
+            recentlyClosedConnIds.set(connId, timer);
+        };
+        const removeConnection = (connId, sendClose, graceful = false) => {
+            const socket = connections.get(connId);
+            const connectTimer = connectTimers.get(connId);
+            connections.delete(connId);
+            connecting.delete(connId);
+            pendingPerConn.delete(connId);
+            pendingBytesPerConn.delete(connId);
+            connectTimers.delete(connId);
+            markRecentlyClosed(connId);
+            if (connectTimer) {
+                clearTimeout(connectTimer);
+            }
+            if (sendClose) {
+                sendCloseSignal(connId);
+            }
+            if (socket && !socket.destroyed) {
+                if (graceful) {
+                    socket.end();
+                    setTimeout(() => {
+                        if (!socket.destroyed) {
+                            socket.destroy();
+                        }
+                    }, 1000).unref();
+                }
+                else {
+                    socket.destroy();
+                }
+            }
+        };
+        const closeAllConnections = () => {
+            for (const connId of Array.from(connections.keys())) {
+                removeConnection(connId, false);
+            }
+            pausedForBackpressure = false;
+            connections.clear();
+            connecting.clear();
+            pendingPerConn.clear();
+            pendingBytesPerConn.clear();
+            for (const timer of recentlyClosedConnIds.values()) {
+                clearTimeout(timer);
+            }
+            recentlyClosedConnIds.clear();
+        };
+        const cleanupWebSocket = () => {
+            if (pingInterval) {
+                clearInterval(pingInterval);
+                pingInterval = undefined;
+            }
+            if (ws) {
+                ws.removeAllListeners();
+                if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+                    ws.close(1000, 'close');
+                }
+                ws = undefined;
+            }
+        };
+        const close = () => {
+            intentionalDisconnect = true;
+            cleanupWebSocket();
+            closeAllConnections();
+            updateConnectionState('disconnected');
+        };
+        const getConnectionState = () => {
+            return connectionState;
+        };
+        const onConnectionStateChange = (callback) => {
+            stateChangeCallbacks.add(callback);
+            return () => {
+                stateChangeCallbacks.delete(callback);
+            };
+        };
+        const resolveReady = (address) => {
+            remoteAddress = address;
+            hasResolved = true;
+            resolve({
+                remoteAddress,
+                close,
+                getConnectionState,
+                onConnectionStateChange,
+            });
+        };
+        const rejectStartup = (err) => {
+            if (!hasResolved) {
+                cleanupWebSocket();
+                closeAllConnections();
+                updateConnectionState('disconnected');
+                reject(err);
+            }
+            else {
+                logger.error(err.message);
+            }
+        };
+        const flushPending = (connId, socket) => {
+            const connectTimer = connectTimers.get(connId);
+            if (connectTimer) {
+                clearTimeout(connectTimer);
+                connectTimers.delete(connId);
+            }
+            const pending = pendingPerConn.get(connId) ?? [];
+            pendingPerConn.delete(connId);
+            pendingBytesPerConn.delete(connId);
+            connecting.delete(connId);
+            for (const payload of pending) {
+                socket.write(payload);
+            }
+        };
+        const connectLocal = (connId, firstPayload) => {
+            // The current wire protocol has data and close frames, but no explicit
+            // "remote TCP accepted" frame. Connect lazily on first payload, which fits
+            // HTTP/WebSocket dev servers. Server-first protocols need a protocol
+            // extension before this can behave like a transparent TCP forward.
+            if (recentlyClosedConnIds.has(connId)) {
+                logger.debug(`Ignoring payload for closed conn=${connId}`);
+                return;
+            }
+            if (connections.size >= maxConnections) {
+                logger.warn(`Rejecting reverse tunnel conn=${connId}: max connections reached`);
+                sendCloseSignal(connId);
+                markRecentlyClosed(connId);
+                return;
+            }
+            if (firstPayload.length > maxPendingBytesPerConnection) {
+                logger.warn(`Rejecting reverse tunnel conn=${connId}: initial payload exceeds pending byte limit`);
+                sendCloseSignal(connId);
+                markRecentlyClosed(connId);
+                return;
+            }
+            pendingPerConn.set(connId, [firstPayload]);
+            pendingBytesPerConn.set(connId, firstPayload.length);
+            connecting.add(connId);
+            const socket = net.createConnection({ host: localHost, port: localPort });
+            // Self-heal a stale pause before applying it to the new socket.
+            resumeIfDrained();
+            if (pausedForBackpressure) {
+                socket.pause();
+            }
+            connections.set(connId, socket);
+            const connectTimer = setTimeout(() => {
+                logger.error(`Local TCP connect timed out conn=${connId} after ${connectTimeoutMs}ms`);
+                if (connections.has(connId)) {
+                    removeConnection(connId, true);
+                }
+            }, connectTimeoutMs);
+            connectTimer.unref();
+            connectTimers.set(connId, connectTimer);
+            socket.on('connect', () => {
+                logger.debug(`Connected conn=${connId} to ${localHost}:${localPort}`);
+                flushPending(connId, socket);
+            });
+            const header = encodeConnectionHeader(connId);
+            const onSent = (err) => {
+                if (err) {
+                    logger.error(`Failed to send conn=${connId} data: ${err.message}`);
+                }
+                resumeIfDrained();
+            };
+            socket.on('data', (chunk) => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    const framed = Buffer.allocUnsafe(4 + chunk.length);
+                    header.copy(framed, 0);
+                    chunk.copy(framed, 4);
+                    ws.send(framed, onSent);
+                    if (!pausedForBackpressure && ws.bufferedAmount > maxBufferedBytes) {
+                        pauseForBackpressure();
+                    }
+                }
+            });
+            socket.on('close', () => {
+                logger.debug(`Local TCP connection closed conn=${connId}`);
+                if (connections.has(connId)) {
+                    removeConnection(connId, true);
+                }
+            });
+            socket.on('error', (err) => {
+                logger.error(`Local TCP connection error conn=${connId}: ${err.message}`);
+                if (connections.has(connId)) {
+                    removeConnection(connId, true);
+                }
+            });
+        };
+        const handleBinaryFrame = (buffer) => {
+            if (buffer.length < 4) {
+                logger.error('Received binary frame shorter than 4 bytes; dropping');
+                return;
+            }
+            const connId = decodeConnectionHeader(buffer);
+            const payload = buffer.subarray(4);
+            if (payload.length === 0) {
+                logger.debug(`Received remote close for conn=${connId}`);
+                removeConnection(connId, false, true);
+                return;
+            }
+            if (recentlyClosedConnIds.has(connId)) {
+                logger.debug(`Ignoring payload for closed conn=${connId}`);
+                return;
+            }
+            const socket = connections.get(connId);
+            if (!socket) {
+                connectLocal(connId, payload);
+                return;
+            }
+            if (connecting.has(connId)) {
+                const pending = pendingPerConn.get(connId) ?? [];
+                const pendingBytes = (pendingBytesPerConn.get(connId) ?? 0) + payload.length;
+                if (pendingBytes > maxPendingBytesPerConnection) {
+                    logger.warn(`Closing reverse tunnel conn=${connId}: pending byte limit exceeded`);
+                    removeConnection(connId, true);
+                    return;
+                }
+                pending.push(payload);
+                pendingPerConn.set(connId, pending);
+                pendingBytesPerConn.set(connId, pendingBytes);
+                return;
+            }
+            socket.write(payload);
+        };
+        const handleControlMessage = (data) => {
+            let parsed;
+            try {
+                parsed = JSON.parse(data.toString());
+            }
+            catch {
+                rejectStartup(new Error(`Malformed reverse tunnel control message: ${data.toString()}`));
+                return;
+            }
+            if (parsed.type === 'ready') {
+                if (typeof parsed.remoteHost !== 'string' || typeof parsed.remotePort !== 'number') {
+                    rejectStartup(new Error(`Malformed reverse tunnel ready message: ${data.toString()}`));
+                    return;
+                }
+                logger.info(`Reverse tunnel ready: ${parsed.remoteHost}:${parsed.remotePort}`);
+                updateConnectionState('connected');
+                resolveReady({ address: parsed.remoteHost, port: parsed.remotePort });
+                return;
+            }
+            if (parsed.type === 'error') {
+                rejectStartup(new Error(parsed.message || 'Reverse tunnel failed to start'));
+                return;
+            }
+            rejectStartup(new Error(`Unexpected reverse tunnel control message type: ${parsed.type}`));
+        };
+        const url = new URL(remoteURL);
+        const proxyAgent = nodeProxyTransport.getWebSocketAgent(url.toString());
+        ws = new WebSocket(url.toString(), {
+            headers: { Authorization: `Bearer ${token}` },
+            ...(proxyAgent ? { agent: proxyAgent } : {}),
+            perMessageDeflate: false,
+        });
+        ws.on('error', (err) => {
+            logger.error('WebSocket error:', err.message);
+            rejectStartup(err);
+        });
+        ws.on('close', (code, reason) => {
+            if (pingInterval) {
+                clearInterval(pingInterval);
+                pingInterval = undefined;
+            }
+            logger.debug(`WebSocket disconnected (code=${code}, reason=${reason.toString()})`);
+            closeAllConnections();
+            updateConnectionState('disconnected');
+            if (!intentionalDisconnect && !hasResolved) {
+                rejectStartup(new Error(`Reverse tunnel WebSocket closed before ready: ${code} ${reason.toString()}`));
+            }
+        });
+        ws.on('open', () => {
+            const socket = ws;
+            logger.debug(`Connected WebSocket to ${url.toString()}`);
+            pingInterval = setInterval(() => {
+                if (socket.readyState === WebSocket.OPEN) {
+                    socket.ping();
+                }
+            }, 30000);
+        });
+        ws.on('message', (data, isBinary) => {
+            if (!hasResolved) {
+                if (isBinary) {
+                    rejectStartup(new Error('Received reverse tunnel binary frame before ready control message'));
+                    return;
+                }
+                handleControlMessage(data);
+                return;
+            }
+            if (!isBinary) {
+                logger.warn(`Ignoring unexpected reverse tunnel text message: ${data.toString()}`);
+                return;
+            }
+            handleBinaryFrame(Buffer.isBuffer(data) ? data
+                : Array.isArray(data) ? Buffer.concat(data)
+                    : Buffer.from(data));
+        });
+    });
+}
+/**
+ * Singleton mode: Single TCP connection forwarded to WebSocket
+ */
+async function startSingletonTcpTunnel(remoteURL, token, hostname, port, options) {
+    const maxReconnectAttempts = options?.maxReconnectAttempts ?? 6;
+    const reconnectDelay = options?.reconnectDelay ?? 1000;
+    const maxReconnectDelay = options?.maxReconnectDelay ?? 30000;
+    const logLevel = options?.logLevel ?? 'info';
+    const logger = {
+        debug: (...args) => {
+            if (logLevel === 'debug')
+                console.log('[Tunnel]', ...args);
+        },
+        info: (...args) => {
+            if (logLevel === 'info' || logLevel === 'debug')
+                console.log('[Tunnel]', ...args);
+        },
+        warn: (...args) => {
+            if (logLevel === 'warn' || logLevel === 'info' || logLevel === 'debug')
+                console.warn('[Tunnel]', ...args);
+        },
+        error: (...args) => {
+            if (logLevel !== 'none')
+                console.error('[Tunnel]', ...args);
+        },
+    };
+    return new Promise((resolve, reject) => {
+        const server = external_net_.createServer();
+        let ws;
+        let pingInterval;
+        let reconnectTimeout;
+        let reconnectAttempts = 0;
+        let intentionalDisconnect = false;
+        let tcpSocket;
+        let connectionState = 'connecting';
+        let sessionId;
+        let lastError;
+        const stateChangeCallbacks = new Set();
+        const updateConnectionState = (newState) => {
+            if (connectionState !== newState) {
+                connectionState = newState;
+                logger.debug(`Connection state changed to: ${newState}`);
+                stateChangeCallbacks.forEach((callback) => {
+                    try {
+                        callback(newState);
+                    }
+                    catch (err) {
+                        logger.error('Error in connection state callback:', err);
+                    }
+                });
+            }
+        };
+        const cleanup = () => {
+            if (reconnectTimeout) {
+                clearTimeout(reconnectTimeout);
+                reconnectTimeout = undefined;
+            }
+            if (pingInterval) {
+                clearInterval(pingInterval);
+                pingInterval = undefined;
+            }
+            if (ws) {
+                ws.removeAllListeners();
+                if (ws.readyState === websocket.OPEN || ws.readyState === websocket.CONNECTING) {
+                    ws.close(1000, 'close');
+                }
+                ws = undefined;
+            }
+        };
+        const close = () => {
+            intentionalDisconnect = true;
+            cleanup();
+            updateConnectionState('disconnected');
+            if (tcpSocket && !tcpSocket.destroyed) {
+                tcpSocket.destroy();
+            }
+            if (server.listening) {
+                server.close();
+            }
+        };
+        const scheduleReconnect = () => {
+            if (intentionalDisconnect) {
+                logger.debug('Skipping reconnection (intentional disconnect)');
+                return;
+            }
+            if (tunnel_isNonRetryableError(lastError ?? '')) {
+                logger.error(`Skipping reconnection (non-retryable error): ${lastError}`);
+                return;
+            }
+            if (!tcpSocket || tcpSocket.destroyed) {
+                logger.debug('Skipping reconnection (TCP socket closed)');
+                return;
+            }
+            if (reconnectAttempts >= maxReconnectAttempts) {
+                logger.error(`Max reconnection attempts (${maxReconnectAttempts}) reached. Closing tunnel.`, lastError ? `Last error: ${lastError}` : '');
+                close();
+                return;
+            }
+            const currentDelay = Math.min(reconnectDelay * Math.pow(2, reconnectAttempts), maxReconnectDelay);
+            reconnectAttempts++;
+            logger.debug(`Scheduling reconnection attempt ${reconnectAttempts} in ${currentDelay}ms...`);
+            updateConnectionState('reconnecting');
+            reconnectTimeout = setTimeout(() => {
+                logger.debug(`Attempting to reconnect (attempt ${reconnectAttempts})...`);
+                setupWebSocket();
+            }, currentDelay);
+        };
+        const setupWebSocket = () => {
+            if (!tcpSocket || tcpSocket.destroyed) {
+                logger.error('Cannot setup WebSocket: TCP socket is closed');
+                return;
+            }
+            cleanup();
+            updateConnectionState('connecting');
+            // Append sessionId as query parameter for server-side session persistence
+            const url = new URL(remoteURL);
+            if (sessionId) {
+                url.searchParams.set('sessionId', sessionId);
+            }
+            const proxyAgent = proxy_transport_nodeProxyTransport.getWebSocketAgent(url.toString());
+            ws = new websocket(url.toString(), {
+                headers: { Authorization: `Bearer ${token}` },
+                ...(proxyAgent ? { agent: proxyAgent } : {}),
+                perMessageDeflate: false,
+            });
+            ws.on('error', (err) => {
+                const errMessage = err.message || String(err);
+                lastError = errMessage;
+                logger.debug('WebSocket error:', errMessage);
+            });
+            ws.on('close', (code, reason) => {
+                if (pingInterval) {
+                    clearInterval(pingInterval);
+                    pingInterval = undefined;
+                }
+                const shouldReconnect = !intentionalDisconnect &&
+                    !tunnel_isNonRetryableError(lastError ?? '') &&
+                    connectionState !== 'disconnected';
+                updateConnectionState('disconnected');
+                logger.debug(`WebSocket disconnected (code=${code}, reason=${reason.toString()})`);
+                // Pause TCP socket to apply backpressure - TCP will handle buffering
+                if (tcpSocket && !tcpSocket.destroyed && !tcpSocket.isPaused()) {
+                    logger.debug('Pausing TCP socket (applying backpressure)');
+                    tcpSocket.pause();
+                }
+                if (shouldReconnect && tcpSocket && !tcpSocket.destroyed) {
+                    scheduleReconnect();
+                }
+                else if (tunnel_isNonRetryableError(lastError ?? '')) {
+                    // Close entire tunnel on non-retryable errors (not just TCP socket)
+                    // This prevents adb from reconnecting and triggering the same error
+                    logger.error(`Closing tunnel due to non-retryable error: ${lastError}`);
+                    close();
+                }
+            });
+            ws.on('open', () => {
+                const socket = ws;
+                logger.debug('WebSocket connected');
+                reconnectAttempts = 0;
+                lastError = undefined;
+                updateConnectionState('connected');
+                pingInterval = setInterval(() => {
+                    if (socket.readyState === websocket.OPEN) {
+                        socket.ping();
+                    }
+                }, 30000);
+                // Resume TCP socket - queued data will flow through
+                if (tcpSocket && tcpSocket.isPaused()) {
+                    logger.debug('Resuming TCP socket (releasing backpressure)');
+                    tcpSocket.resume();
+                }
+                // TCP → WS: Forward data directly
+                const onTcpData = (chunk) => {
+                    if (socket.readyState === websocket.OPEN) {
+                        socket.send(chunk);
+                    }
+                    // If WebSocket is not ready, data will queue in TCP buffers (backpressure)
+                };
+                // Remove old listener if exists and add new one
+                tcpSocket.removeListener('data', onTcpData);
+                tcpSocket.on('data', onTcpData);
+                // WS → TCP
+                socket.on('message', (data) => {
+                    if (tcpSocket && !tcpSocket.destroyed) {
+                        tcpSocket.write(data);
+                    }
+                });
+            });
+        };
+        // TCP server error
+        server.once('error', (err) => {
+            close();
+            reject(new Error(`TCP server error: ${err.message}`));
+        });
+        const getConnectionState = () => {
+            return connectionState;
+        };
+        const onConnectionStateChange = (callback) => {
+            stateChangeCallbacks.add(callback);
+            return () => {
+                stateChangeCallbacks.delete(callback);
+            };
+        };
+        // Listening
+        server.once('listening', () => {
+            const address = server.address();
+            if (!address || typeof address === 'string') {
+                close();
+                return reject(new Error('Failed to obtain listening address'));
+            }
+            resolve({
+                address,
+                close,
+                getConnectionState,
+                onConnectionStateChange,
+            });
+        });
+        // Helper to clean up current connection but keep server alive
+        const cleanupConnection = () => {
+            cleanup();
+            updateConnectionState('disconnected');
+            if (tcpSocket && !tcpSocket.destroyed) {
+                tcpSocket.destroy();
+                tcpSocket = undefined;
+            }
+            // Reset reconnection state for next connection
+            reconnectAttempts = 0;
+            intentionalDisconnect = false;
+            sessionId = undefined;
+            lastError = undefined;
+            logger.debug('Connection cleaned up, ready for new TCP connection');
+        };
+        // On TCP connection (can happen multiple times)
+        server.on('connection', (socket) => {
+            // If there's already an active connection, reject the new one
+            if (tcpSocket && !tcpSocket.destroyed) {
+                logger.debug('Rejecting new TCP connection - already have an active connection');
+                socket.destroy();
+                return;
+            }
+            // Generate a new sessionId for this TCP connection.
+            // This ID persists across WebSocket reconnects, allowing the server
+            // to associate reconnecting clients with their existing ADB session.
+            sessionId = external_crypto_.randomUUID();
+            logger.debug('TCP client connected', 'sessionId', sessionId);
+            tcpSocket = socket;
+            // TCP socket handlers
+            tcpSocket.on('close', () => {
+                logger.debug('TCP socket closed by client');
+                cleanupConnection();
+            });
+            tcpSocket.on('error', (err) => {
+                logger.error('TCP socket error:', err);
+                cleanupConnection();
+            });
+            // Start WebSocket connection
+            setupWebSocket();
+        });
+        // Start listening
+        server.listen(port, hostname);
+    });
+}
+/**
+ * Multiplexed mode: Multiple TCP connections multiplexed over a single WebSocket
+ *
+ * Each TCP connection is assigned a unique 32-bit connection ID. All data sent
+ * to the WebSocket is prefixed with a 4-byte big-endian header containing the
+ * connection ID. The server responds with data prefixed with the same header.
+ *
+ * A close signal for a connection is indicated by sending a header-only packet
+ * (4 bytes with no payload) for that connection ID.
+ */
+async function startMultiplexedTcpTunnel(remoteURL, token, hostname, port, options) {
+    const logLevel = options?.logLevel ?? 'info';
+    const logger = {
+        debug: (...args) => {
+            if (logLevel === 'debug')
+                console.log('[Tunnel:Mux]', ...args);
+        },
+        info: (...args) => {
+            if (logLevel === 'info' || logLevel === 'debug')
+                console.log('[Tunnel:Mux]', ...args);
+        },
+        warn: (...args) => {
+            if (logLevel === 'warn' || logLevel === 'info' || logLevel === 'debug')
+                console.warn('[Tunnel:Mux]', ...args);
+        },
+        error: (...args) => {
+            if (logLevel !== 'none')
+                console.error('[Tunnel:Mux]', ...args);
+        },
+    };
+    return new Promise((resolve, reject) => {
+        const server = external_net_.createServer();
+        // Map of connection ID to TCP socket
+        const connections = new Map();
+        // Counter for generating unique connection IDs
+        let nextConnId = 1;
+        let ws;
+        let pingInterval;
+        let intentionalDisconnect = false;
+        // True once the initial connect has succeeded. Initial-connect failures
+        // reject the outer promise (no reconnect); only post-establishment drops
+        // reconnect, keeping the local listener open so long builds survive a blip.
+        let established = false;
+        let connectionState = 'connecting';
+        const maxReconnectAttempts = options?.maxReconnectAttempts ?? 6;
+        const reconnectDelay = options?.reconnectDelay ?? 1000;
+        const maxReconnectDelay = options?.maxReconnectDelay ?? 30000;
+        let reconnectAttempts = 0;
+        let reconnectTimeout;
+        let lastError;
+        const stateChangeCallbacks = new Set();
+        const updateConnectionState = (newState) => {
+            if (connectionState !== newState) {
+                connectionState = newState;
+                logger.debug(`Connection state changed to: ${newState}`);
+                stateChangeCallbacks.forEach((callback) => {
+                    try {
+                        callback(newState);
+                    }
+                    catch (err) {
+                        logger.error('Error in connection state callback:', err);
+                    }
+                });
+            }
+        };
+        const cleanupWebSocket = () => {
+            if (pingInterval) {
+                clearInterval(pingInterval);
+                pingInterval = undefined;
+            }
+            if (ws) {
+                ws.removeAllListeners();
+                if (ws.readyState === websocket.OPEN || ws.readyState === websocket.CONNECTING) {
+                    ws.close(1000, 'close');
+                }
+                ws = undefined;
+            }
+        };
+        const closeAllConnections = () => {
+            for (const [connId, socket] of connections) {
+                logger.debug(`Closing TCP connection ${connId}`);
+                if (!socket.destroyed) {
+                    socket.destroy();
+                }
+            }
+            connections.clear();
+        };
+        const close = () => {
+            intentionalDisconnect = true;
+            if (reconnectTimeout) {
+                clearTimeout(reconnectTimeout);
+                reconnectTimeout = undefined;
+            }
+            cleanupWebSocket();
+            closeAllConnections();
+            updateConnectionState('disconnected');
+            if (server.listening) {
+                server.close();
+            }
+        };
+        // Single reconnect scheduler. Only ws.on('close') drives it (after the
+        // tunnel is established), so there is no double-scheduling race; the
+        // `reconnectTimeout` guard is belt-and-suspenders. Mirrors the singleton
+        // tunnel's backoff, but tears down per-connection streams on each drop
+        // since a multiplexed connId cannot be resumed across a WS reconnect.
+        const scheduleReconnect = () => {
+            if (intentionalDisconnect || reconnectTimeout) {
+                return;
+            }
+            if (tunnel_isNonRetryableError(lastError ?? '')) {
+                logger.error(`Closing multiplexed tunnel (non-retryable error): ${lastError}`);
+                close();
+                return;
+            }
+            if (reconnectAttempts >= maxReconnectAttempts) {
+                logger.error(`Max reconnection attempts (${maxReconnectAttempts}) reached. Closing tunnel.`);
+                close();
+                return;
+            }
+            const currentDelay = Math.min(reconnectDelay * Math.pow(2, reconnectAttempts), maxReconnectDelay);
+            reconnectAttempts++;
+            updateConnectionState('reconnecting');
+            logger.debug(`Scheduling reconnection attempt ${reconnectAttempts} in ${currentDelay}ms...`);
+            reconnectTimeout = setTimeout(() => {
+                reconnectTimeout = undefined;
+                // On failure the new ws's own 'close' handler schedules the next
+                // attempt, so here we only swallow the rejection.
+                setupWebSocket().catch(() => { });
+            }, currentDelay);
+        };
+        // Send close signal for a connection (header-only packet)
+        const sendCloseSignal = (connId) => {
+            if (ws && ws.readyState === websocket.OPEN) {
+                const header = encodeConnectionHeader(connId);
+                ws.send(header);
+                logger.debug(`Sent close signal for connection ${connId}`);
+            }
+        };
+        // Remove a connection from tracking
+        const removeConnection = (connId) => {
+            const socket = connections.get(connId);
+            if (socket) {
+                if (!socket.destroyed) {
+                    socket.destroy();
+                }
+                connections.delete(connId);
+                logger.debug(`Removed connection ${connId}`);
+            }
+        };
+        const setupWebSocket = () => {
+            return new Promise((resolveWs, rejectWs) => {
+                cleanupWebSocket();
+                updateConnectionState('connecting');
+                // Build URL with mode=multiplexed query parameter
+                const url = new URL(remoteURL);
+                url.searchParams.set('mode', 'multiplexed');
+                logger.debug(`Connecting WebSocket to: ${url.toString()}`);
+                const proxyAgent = proxy_transport_nodeProxyTransport.getWebSocketAgent(url.toString());
+                ws = new websocket(url.toString(), {
+                    headers: { Authorization: `Bearer ${token}` },
+                    ...(proxyAgent ? { agent: proxyAgent } : {}),
+                    perMessageDeflate: false,
+                });
+                ws.on('error', (err) => {
+                    const errMessage = err.message || String(err);
+                    lastError = errMessage;
+                    logger.error('WebSocket error:', errMessage, err.code || '');
+                    rejectWs(err);
+                });
+                ws.on('close', (code, reason) => {
+                    if (pingInterval) {
+                        clearInterval(pingInterval);
+                        pingInterval = undefined;
+                    }
+                    logger.debug(`WebSocket disconnected (code=${code}, reason=${reason.toString()})`);
+                    // Per-connection streams cannot survive a WS drop (their remote peers
+                    // are gone), so tear them down; bazel's own gRPC retries re-establish
+                    // channels once the WS is back.
+                    closeAllConnections();
+                    // Before establishment, the listening handler's catch rejects + closes
+                    // (no reconnect). After establishment, a non-intentional drop reconnects
+                    // (keeping the listener open) instead of killing the tunnel.
+                    if (!established || intentionalDisconnect) {
+                        updateConnectionState('disconnected');
+                        return;
+                    }
+                    scheduleReconnect();
+                });
+                ws.on('open', () => {
+                    const socket = ws;
+                    logger.debug('WebSocket connected');
+                    reconnectAttempts = 0;
+                    lastError = undefined;
+                    updateConnectionState('connected');
+                    pingInterval = setInterval(() => {
+                        if (socket.readyState === websocket.OPEN) {
+                            socket.ping();
+                        }
+                    }, 30000);
+                    // WS → TCP: Demultiplex incoming data
+                    socket.on('message', (data) => {
+                        const buffer = data;
+                        logger.debug(`WS→TCP raw message: ${buffer.length} bytes`);
+                        if (buffer.length < 4) {
+                            logger.error('Received binary frame shorter than 4 bytes; dropping');
+                            return;
+                        }
+                        const connId = decodeConnectionHeader(buffer);
+                        const payload = buffer.subarray(4);
+                        // Close signal (header only, no payload)
+                        if (payload.length === 0) {
+                            logger.debug(`Received close signal for connection ${connId}`);
+                            removeConnection(connId);
+                            return;
+                        }
+                        logger.debug(`WS→TCP [conn=${connId}] ${payload.length} bytes: ${payload
+                            .subarray(0, Math.min(200, payload.length))
+                            .toString('utf8')
+                            .replace(/[\x00-\x1f]/g, '.')}`);
+                        const tcpSocket = connections.get(connId);
+                        if (tcpSocket && !tcpSocket.destroyed) {
+                            tcpSocket.write(payload);
+                        }
+                        else {
+                            logger.debug(`Received data for unknown/closed connection ${connId}`);
+                        }
+                    });
+                    // WebSocket is now ready - resolve the promise
+                    resolveWs();
+                });
+            });
+        };
+        // TCP server error
+        server.once('error', (err) => {
+            close();
+            reject(new Error(`TCP server error: ${err.message}`));
+        });
+        const getConnectionState = () => {
+            return connectionState;
+        };
+        const onConnectionStateChange = (callback) => {
+            stateChangeCallbacks.add(callback);
+            return () => {
+                stateChangeCallbacks.delete(callback);
+            };
+        };
+        // Listening
+        server.once('listening', async () => {
+            const address = server.address();
+            if (!address || typeof address === 'string') {
+                close();
+                return reject(new Error('Failed to obtain listening address'));
+            }
+            logger.debug(`Multiplexed tunnel listening on ${address.address}:${address.port}`);
+            // Start WebSocket connection and wait for it to be ready
+            try {
+                await setupWebSocket();
+                established = true;
+                logger.debug('WebSocket ready, tunnel fully initialized');
+                resolve({
+                    address,
+                    close,
+                    getConnectionState,
+                    onConnectionStateChange,
+                });
+            }
+            catch (err) {
+                close();
+                reject(new Error(`Failed to establish WebSocket connection: ${err}`));
+            }
+        });
+        // On TCP connection - allow multiple connections in multiplexed mode
+        server.on('connection', (socket) => {
+            // Until the upstream WS is OPEN there is no channel to carry this
+            // connection: either it hasn't connected yet (the listener is up before
+            // setupWebSocket resolves) or it dropped mid-build and is reconnecting.
+            // Accepting it and dropping its bytes builds TCP backpressure that
+            // surfaces to bazel as an opaque ECONNRESET wall; refuse it cleanly so
+            // bazel's gRPC retries instead and succeed once the WS is up. (A real
+            // build connects after the endpoint is advertised, i.e. post-establish.)
+            if (!ws || ws.readyState !== websocket.OPEN) {
+                socket.destroy();
+                return;
+            }
+            // Assign a unique connection ID
+            const connId = nextConnId++;
+            // Wrap around at 32-bit max to stay within uint32 range
+            if (nextConnId > 0xffffffff) {
+                nextConnId = 1;
+            }
+            connections.set(connId, socket);
+            logger.debug(`New TCP connection ${connId} from ${socket.remoteAddress}:${socket.remotePort}, WS state=${ws?.readyState}, total connections=${connections.size}`);
+            // TCP → WS: Forward data with connection ID header
+            socket.on('data', (chunk) => {
+                if (ws && ws.readyState === websocket.OPEN) {
+                    const header = encodeConnectionHeader(connId);
+                    const framed = Buffer.concat([header, chunk]);
+                    logger.debug(`TCP→WS [conn=${connId}] ${chunk.length} bytes: ${chunk
+                        .subarray(0, Math.min(200, chunk.length))
+                        .toString('utf8')
+                        .replace(/[\x00-\x1f]/g, '.')}`);
+                    ws.send(framed, (err) => {
+                        if (err) {
+                            logger.error(`TCP→WS [conn=${connId}] send error: ${err.message}`);
+                        }
+                    });
+                }
+                else {
+                    // The WS dropped mid-stream: close this connection cleanly instead of
+                    // silently buffering bytes that can never be delivered (the remote gRPC
+                    // peer is gone), so bazel sees a retryable disconnect rather than stalled
+                    // backpressure that eventually resets with an opaque error.
+                    logger.debug(`TCP→WS [conn=${connId}] WS not open (state=${ws?.readyState}), closing connection`);
+                    socket.destroy();
+                }
+            });
+            socket.on('close', () => {
+                logger.debug(`TCP connection ${connId} closed by client`);
+                sendCloseSignal(connId);
+                connections.delete(connId);
+            });
+            socket.on('error', (err) => {
+                logger.error(`TCP connection ${connId} error:`, err);
+                sendCloseSignal(connId);
+                connections.delete(connId);
+            });
+        });
+        // Start listening
+        server.listen(port, hostname);
+    });
+}
+const tunnel_isNonRetryableError = (errMessage) => {
+    const match = errMessage.match(/Unexpected server response: (\d+)/);
+    if (match && match[1]) {
+        const statusCode = parseInt(match[1], 10);
+        return statusCode >= 400 && statusCode < 500;
+    }
+    return false;
+};
+function tunnel_assertPort(port, name, min, max) {
+    if (!Number.isInteger(port) || port < min || port > max) {
+        throw new Error(`${name} must be an integer between ${min} and ${max}`);
+    }
+}
+/**
+ * Encode a 32-bit connection ID as a 4-byte big-endian header
+ */
+function encodeConnectionHeader(connId) {
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(connId, 0);
+    return header;
+}
+/**
+ * Decode a 4-byte big-endian header into a 32-bit connection ID
+ */
+function decodeConnectionHeader(header) {
+    if (header.length < 4) {
+        throw new Error('Header must be at least 4 bytes');
+    }
+    return header.readUInt32BE(0);
+}
+//# sourceMappingURL=tunnel.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/rbe-session.mjs
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Matches the transient gateway / dropped-connection errors that occur right
+ * after an instance is created, when its proxy path is not fully serving yet.
+ *
+ * The HTTP part anchors on the exact `failed: <code>` shape `directInstanceHttpError`
+ * produces (`${operation} failed: ${status}...`), so a bare 502/503/504 buried in
+ * a response body or an instance id does NOT count as transient. Fetch-thrown
+ * network errors carry their own names and are matched directly. A 404 never
+ * reaches here; `readRbeResponse` maps it to RbeUnsupportedError first.
+ */
+const TRANSIENT = /failed: (?:502|503|504)\b|\bEOF\b|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed/i;
+function isTransientError(err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return TRANSIENT.test(message);
+}
+/**
+ * Retries `fn` on transient gateway errors (or on whatever `retryOn` matches
+ * when given). Non-matching errors propagate immediately. After exhausting
+ * `attempts`, throws the last error.
+ */
+async function retryTransient(fn, opts = {}) {
+    const sleep = opts.sleep ?? defaultSleep;
+    const attempts = opts.attempts ?? 5;
+    const retryOn = opts.retryOn ?? isTransientError;
+    let lastErr;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+            return await fn();
+        }
+        catch (err) {
+            if (!retryOn(err)) {
+                throw err;
+            }
+            lastErr = err;
+            if (attempt < attempts) {
+                const message = err instanceof Error ? err.message : String(err);
+                opts.log?.(`Retrying after error (${message.trim()})...`);
+                await sleep(2000 * attempt);
+            }
+        }
+    }
+    throw lastErr;
+}
+/**
+ * Polls `getRbe` until the stack is `running` (with a usable frontend port and
+ * Xcode version), starting from the `initial` status returned by `startRbe`.
+ * Each poll is wrapped in retryTransient so a transient blip mid-startup does
+ * not abort. Throws when the stack ends in `failed`, stays `starting` past
+ * `maxAttempts`, or reports `running` without the fields the caller needs.
+ */
+async function waitForRbeRunning(client, initial, opts = {}) {
+    const sleep = opts.sleep ?? defaultSleep;
+    const maxAttempts = opts.maxAttempts ?? 15;
+    let status = initial;
+    for (let attempt = 0; status.state === 'starting' && attempt < maxAttempts; attempt++) {
+        await sleep(2000);
+        status = await retryTransient(() => client.getRbe(), { sleep });
+    }
+    if (status.state !== 'running' || !status.frontendPort || !status.xcodeVersion) {
+        throw new Error(`Remote-execution stack failed to start: ${status.error ?? `state is ${status.state}`}`);
+    }
+    return status;
+}
+//# sourceMappingURL=rbe-session.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/resources/xcode-instances-helpers.mjs
 
 
@@ -83376,24 +88404,151 @@ async function folder_sync_ignore_createIgnoreFn(rootDir, options) {
 
 
 
-function xcode_instances_helpers_createLogger(logLevel) {
-    const shouldLog = (level) => {
-        const levels = ['none', 'error', 'warn', 'info', 'debug'];
-        return levels.indexOf(logLevel) >= levels.indexOf(level);
-    };
-    return (level, msg) => {
-        if (!shouldLog(level))
-            return;
-        const prefix = '[XcodeInstance]';
-        if (level === 'error' || level === 'warn') {
-            console[level](prefix, msg);
-        }
-        else {
-            console.log(prefix, msg);
-        }
+
+
+
+
+
+
+
+/** Default local TCP port the RBE tunnel listens on. */
+const DEFAULT_RBE_TUNNEL_PORT = 8980;
+function normalizeWorkspaceRelativePath(remotePath) {
+    if (remotePath === '' ||
+        remotePath.startsWith('/') ||
+        remotePath.includes('\\') ||
+        remotePath.includes('\0')) {
+        throw new Error(`invalid sandbox home path from server: ${remotePath}`);
+    }
+    const parts = remotePath.split('/');
+    if (parts.some((part) => part === '' || part === '.' || part === '..')) {
+        throw new Error(`invalid sandbox home path from server: ${remotePath}`);
+    }
+    return parts.join('/');
+}
+async function fetchSandboxInfo(apiUrl, token) {
+    const res = await proxy_transport_nodeProxyTransport.fetch(`${apiUrl}/info`, {
+        method: 'GET',
+        headers: {
+            Authorization: `Bearer ${token}`,
+        },
+    });
+    const body = await readJsonResponse(res, 'GET /info');
+    if (!body.homeDir) {
+        throw new Error('GET /info response is missing homeDir');
+    }
+    return {
+        homeDir: normalizeWorkspaceRelativePath(body.homeDir),
     };
 }
+/**
+ * Derives the websocket URL of limbuild's /rbe/tunnel endpoint from the
+ * instance apiUrl, mirroring deriveReverseTunnelUrl in ios-client.ts.
+ */
+function deriveRbeTunnelUrl(apiUrl) {
+    const url = new URL(apiUrl);
+    if (url.protocol === 'https:') {
+        url.protocol = 'wss:';
+    }
+    else if (url.protocol === 'http:') {
+        url.protocol = 'ws:';
+    }
+    else {
+        throw new Error(`Unsupported apiUrl protocol for rbe tunnel: ${url.protocol}`);
+    }
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}/rbe/tunnel`;
+    url.search = '';
+    url.hash = '';
+    // The tunnel layer (startMultiplexedTcpTunnel) appends mode=multiplexed to
+    // the URL itself, so we don't set it here.
+    return url.toString();
+}
+/**
+ * Raised when an `/rbe` request returns 404. limbuild's `/rbe` routes only
+ * exist on builds with remote-execution support, so a 404 there means RBE is
+ * unavailable on this instance (an older limbuild, or the wrong environment) —
+ * NOT that the instance is missing. Kept distinct from NotFoundError so the CLI
+ * does not mistake it for a vanished instance and spin up replacements.
+ */
+class RbeUnsupportedError extends error_LimrunError {
+    constructor(operation) {
+        super(`Remote build execution is not available on this Xcode instance (${operation} returned 404). ` +
+            'Its limbuild may predate RBE support, or you may be targeting the wrong environment ' +
+            '(for example production instead of staging).');
+        this.name = 'RbeUnsupportedError';
+    }
+}
+/**
+ * Reads an `/rbe` JSON response, mapping a 404 to RbeUnsupportedError (a route
+ * 404 means RBE is not supported here, never a missing instance).
+ */
+async function readRbeResponse(res, operation) {
+    if (res.status === 404) {
+        await res.text().catch(() => undefined);
+        throw new RbeUnsupportedError(operation);
+    }
+    return readJsonResponse(res, operation);
+}
+async function readJsonResponse(res, operation) {
+    const text = await res.text();
+    if (!res.ok) {
+        throw directInstanceHttpError(operation, res.status, text, res.headers);
+    }
+    if (!text.trim()) {
+        throw new Error(`${operation} returned an empty response`);
+    }
+    return JSON.parse(text);
+}
 class XcodeInstances extends xcode_instances_XcodeInstances {
+    /**
+     * List the instance's persisted build logs.
+     */
+    listBuildLogs(id, options) {
+        return this._client.get(path_path `/v1/xcode_instances/${id}/build_logs`, options);
+    }
+    /**
+     * List the instance's persisted Bazel RBE invocation logs.
+     */
+    listBazelBuildLogs(id, options) {
+        return this._client.get(path_path `/v1/xcode_instances/${id}/bazel_build_logs`, options);
+    }
+    /**
+     * Create an Xcode instance, optionally with a build cache.
+     *
+     * Widens the generated signature with `spec.cache`; drop this override once the generator
+     * knows about the field. The request body passes through untouched either way.
+     */
+    create(params, options) {
+        return super.create(params, options);
+    }
+    /** Current cache configuration and status of an instance. */
+    getCache(id, options) {
+        return this._client.get(path_path `/v1/xcode_instances/${id}/cache`, options);
+    }
+    /**
+     * Bind the destination key this instance publishes under at termination. Set once: binding
+     * the same key again is accepted, a different one is rejected.
+     *
+     * The instance needs a stable directory to publish from, which only a create that asked for
+     * caching allocates, so bind on an instance created with cache paths or a cache key.
+     */
+    bindCacheKey(id, key, options) {
+        return this._client.put(path_path `/v1/xcode_instances/${id}/cache`, {
+            body: { key },
+            ...options,
+        });
+    }
+    /**
+     * Follow an instance's cache status until the chosen side reaches a terminal phase. Reports
+     * every phase change through `onUpdate`, so a caller can show a restore as it happens.
+     */
+    followCache(id, options) {
+        const apiKey = this._client.apiKey;
+        if (!apiKey) {
+            throw new Error('Following cache status needs an API key on the client');
+        }
+        return followXcodeCache({ baseURL: this._client.baseURL, apiKey, instanceId: id }, options);
+    }
     async createClient(params) {
         let apiUrl;
         let token;
@@ -83408,15 +88563,72 @@ class XcodeInstances extends xcode_instances_XcodeInstances {
             apiUrl = params.apiUrl;
             token = params.token;
         }
-        const log = xcode_instances_helpers_createLogger(params.logLevel ?? 'info');
+        const log = createDaemonLogger('[XcodeInstance]', params.logLevel ?? 'info');
         const client = this._client;
+        let sandboxInfoPromise;
+        const getSandboxInfo = () => {
+            sandboxInfoPromise ?? (sandboxInfoPromise = fetchSandboxInfo(apiUrl, token));
+            return sandboxInfoPromise;
+        };
+        // Shared local closures. The methods below live in an object literal over
+        // these closures (not `this`), so anything reused across methods is defined
+        // here once and called from each method.
+        const attachSimulatorImpl = async (simulator) => {
+            let simApiUrl;
+            let simToken;
+            if ('status' in simulator) {
+                if (!simulator.status.apiUrl) {
+                    throw new Error('Simulator instance not ready: apiUrl is not available');
+                }
+                simApiUrl = simulator.status.apiUrl;
+                simToken = simulator.status.token;
+            }
+            else {
+                simApiUrl = simulator.apiUrl;
+                simToken = simulator.token;
+            }
+            const res = await proxy_transport_nodeProxyTransport.fetch(`${apiUrl}/simulator`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ apiUrl: simApiUrl, token: simToken }),
+            });
+            return readJsonResponse(res, 'POST /simulator');
+        };
+        const deleteSimulatorImpl = async (iosInstanceId) => {
+            try {
+                await client.iosInstances.delete(iosInstanceId);
+                return true;
+            }
+            catch {
+                return false;
+            }
+        };
+        const attachNewSimulatorImpl = async () => {
+            const simulator = await client.iosInstances.create({ wait: true });
+            // The sim exists from here; if attach fails, delete it so we never leak an
+            // orphan the caller can't reap.
+            try {
+                await attachSimulatorImpl(simulator);
+            }
+            catch (err) {
+                await deleteSimulatorImpl(simulator.metadata.id);
+                throw err;
+            }
+            return { iosInstanceId: simulator.metadata.id, simulator };
+        };
         return {
             async sync(localCodePath, opts) {
-                const resolvedPath = external_path_.resolve(localCodePath);
-                const folderName = external_path_.basename(resolvedPath);
-                const hash = external_crypto_.createHash('sha1').update(resolvedPath).digest('hex').slice(0, 8);
-                const cacheKey = `limsync-cache-${folderName}-${hash}`;
-                const basisCacheDir = opts?.basisCacheDir ?? external_path_.join(external_os_namespaceObject.tmpdir(), cacheKey);
+                const { cacheKey, basisCacheDir } = deriveBasisCache(localCodePath, opts?.basisCacheDir);
+                const sandboxInfo = opts?.additionalFiles && opts.additionalFiles.length > 0 ? await getSandboxInfo() : undefined;
+                const additionalFiles = opts?.additionalFiles?.map((file) => ({
+                    localPath: file.localPath,
+                    remotePath: sandboxInfo && file.remotePath.startsWith('~/') ?
+                        `${sandboxInfo.homeDir}/${file.remotePath.slice(2)}`
+                        : file.remotePath,
+                }));
                 const codeSyncOpts = {
                     apiUrl,
                     token,
@@ -83424,101 +88636,382 @@ class XcodeInstances extends xcode_instances_XcodeInstances {
                     install: opts?.install ?? true,
                     ignoreFn: await folder_sync_ignore_createIgnoreFn(localCodePath, {
                         basisCacheDir,
-                        additional: (relativePath) => {
-                            if (relativePath.startsWith('build/') ||
-                                relativePath.startsWith('.build/') ||
-                                relativePath.startsWith('DerivedData/') ||
-                                relativePath.startsWith('Index.noindex/') ||
-                                relativePath.startsWith('ModuleCache.noindex/') ||
-                                relativePath.startsWith('.index-build/')) {
-                                return true;
-                            }
-                            if (relativePath.startsWith('.swiftpm/') ||
-                                relativePath.startsWith('Pods/') ||
-                                relativePath.startsWith('Carthage/Build/')) {
-                                return true;
-                            }
-                            if (relativePath.includes('/xcuserdata/')) {
-                                return true;
-                            }
-                            if (relativePath.includes('.dSYM/')) {
-                                return true;
-                            }
-                            if (opts?.ignore?.(relativePath)) {
-                                return true;
-                            }
-                            return false;
-                        },
+                        log,
+                        xcodeDefaults: true,
+                        ...(opts?.include ? { include: opts.include } : {}),
+                        ...(opts?.ignore ? { additional: opts.ignore } : {}),
                     }),
                     basisCacheDir,
                     watch: opts?.watch ?? true,
-                    maxPatchBytes: opts?.maxPatchBytes ?? 4 * 1024 * 1024,
                     launchMode: 'ForegroundIfRunning',
                     log,
+                    // The limbuild workspace sync understands symlink entries; the
+                    // limulator app-install sync (ios-client.ts) does not and keeps
+                    // the default skip behavior.
+                    syncSymlinks: true,
+                    ...(additionalFiles ? { additionalFiles } : {}),
+                    ...(opts?.onSyncComplete ? { onSyncComplete: opts.onSyncComplete } : {}),
                 };
                 const result = await folder_sync_syncFolder(localCodePath, codeSyncOpts);
-                if (result.stopWatching) {
-                    return { stopWatching: result.stopWatching };
+                const out = {};
+                if (result.bytesSent !== undefined) {
+                    out.bytesSent = result.bytesSent;
                 }
-                return {};
+                if (result.stopWatching) {
+                    out.stopWatching = result.stopWatching;
+                }
+                return out;
             },
             xcodebuild(settings, options) {
+                if (options?.reactNative?.devServerURL && settings?.configuration === 'Release') {
+                    throw new Error('reactNative.devServerURL is only supported for Debug builds');
+                }
+                if (options?.buildSettings) {
+                    validateBuildSettings(options.buildSettings);
+                }
                 const request = {
                     command: 'xcodebuild',
                     ...(settings && { xcodebuild: settings }),
+                    ...(options?.xcodegen && { xcodegen: options.xcodegen }),
+                    ...(options?.reactNative && { reactNative: options.reactNative }),
+                    ...(options?.signing && { signing: options.signing }),
+                    ...(options?.cloudSigning && { cloudSigning: options.cloudSigning }),
+                    // The SDK calls this App Store; limbuild's existing wire field remains
+                    // testflight until the exec API is revised separately.
+                    ...(options?.appstore && { testflight: options.appstore }),
+                    ...(options?.buildSettings && { buildSettings: options.buildSettings }),
+                    ...(options?.gitInit !== undefined && { gitInit: options.gitInit }),
+                    ...(options?.webhook && { webhook: options.webhook }),
                 };
-                if (options?.upload) {
-                    const uploadName = options.upload.assetName;
-                    const requestPromise = client.assets
-                        .getOrCreate({ name: uploadName })
-                        .then((asset) => {
+                if (options?.upload && 'assetName' in options.upload) {
+                    const requestPromise = mintAssetUploadUrls(client.assets, options.upload.assetName, undefined, options.upload.uploadOptions).then((asset) => {
                         request.signedUploadUrl = asset.signedUploadUrl;
+                        // Lets limbuild record the built app's metadata on the asset.
+                        request.assetId = asset.id;
                         request.additionalMetadata = { signedDownloadUrl: asset.signedDownloadUrl };
                         return request;
-                    })
-                        .catch((err) => {
-                        throw new Error(`Failed to create upload URL for artifact '${uploadName}': ${err instanceof Error ? err.message : err}`);
                     });
                     return exec_client_exec(requestPromise, { apiUrl, token, log });
                 }
+                if (options?.upload && 'signedUploadUrl' in options.upload) {
+                    request.signedUploadUrl = options.upload.signedUploadUrl;
+                }
                 return exec_client_exec(request, { apiUrl, token, log });
             },
-            async attachSimulator(simulator) {
-                let simApiUrl;
-                let simToken;
-                if ('status' in simulator) {
-                    if (!simulator.status.apiUrl) {
-                        throw new Error('Simulator instance not ready: apiUrl is not available');
-                    }
-                    simApiUrl = simulator.status.apiUrl;
-                    simToken = simulator.status.token;
+            run(commandLine, options) {
+                if (commandLine.trim() === '') {
+                    throw new Error('commandLine must not be empty');
                 }
-                else {
-                    simApiUrl = simulator.apiUrl;
-                    simToken = simulator.token;
+                if (options?.timeoutSeconds !== undefined &&
+                    (!Number.isInteger(options.timeoutSeconds) ||
+                        options.timeoutSeconds < 1 ||
+                        options.timeoutSeconds > 21600)) {
+                    throw new Error('timeoutSeconds must be an integer between 1 and 21600');
                 }
+                const request = {
+                    command: 'run',
+                    commandLine,
+                    cwd: options?.cwd ?? '.',
+                    ...(options?.env && { env: options.env }),
+                    ...(options?.timeoutSeconds !== undefined && { timeoutSeconds: options.timeoutSeconds }),
+                };
+                return exec_client_exec(request, { apiUrl, token, log });
+            },
+            async getSimulator() {
                 const res = await proxy_transport_nodeProxyTransport.fetch(`${apiUrl}/simulator`, {
+                    method: 'GET',
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                    },
+                });
+                return readJsonResponse(res, 'GET /simulator');
+            },
+            attachSimulator: attachSimulatorImpl,
+            attachNewSimulator: attachNewSimulatorImpl,
+            deleteSimulator: deleteSimulatorImpl,
+            async startRbe(opts) {
+                const res = await proxy_transport_nodeProxyTransport.fetch(`${apiUrl}/rbe`, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
                         Authorization: `Bearer ${token}`,
                     },
-                    body: JSON.stringify({ apiUrl: simApiUrl, token: simToken }),
+                    body: JSON.stringify(opts ?? {}),
                 });
-                if (!res.ok) {
-                    const text = await res.text();
-                    throw new Error(`POST /simulator failed: ${res.status} ${text}`);
+                return readRbeResponse(res, 'POST /rbe');
+            },
+            async getRbe() {
+                const res = await proxy_transport_nodeProxyTransport.fetch(`${apiUrl}/rbe`, {
+                    method: 'GET',
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                    },
+                });
+                return readRbeResponse(res, 'GET /rbe');
+            },
+            async stopRbe() {
+                const res = await proxy_transport_nodeProxyTransport.fetch(`${apiUrl}/rbe`, {
+                    method: 'DELETE',
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                    },
+                });
+                return readRbeResponse(res, 'DELETE /rbe');
+            },
+            async startRbeTunnel(opts) {
+                return tunnel_startTcpTunnel(deriveRbeTunnelUrl(apiUrl), token, opts?.host ?? '127.0.0.1', opts?.port ?? DEFAULT_RBE_TUNNEL_PORT, {
+                    mode: 'multiplexed',
+                    logLevel: opts?.logLevel ?? params.logLevel ?? 'info',
+                });
+            },
+            async uploadLatestRbeBuild(opts) {
+                let signedUploadUrl;
+                let signedDownloadUrl;
+                if (opts.assetName !== undefined) {
+                    if (!opts.assetName) {
+                        throw new Error('assetName must not be empty');
+                    }
+                    const asset = await mintAssetUploadUrls(client.assets, opts.assetName, opts.ttl);
+                    signedUploadUrl = asset.signedUploadUrl;
+                    signedDownloadUrl = asset.signedDownloadUrl;
                 }
+                else {
+                    signedUploadUrl = opts.signedUploadUrl;
+                }
+                const post = async () => {
+                    // The daemon uploads to asset storage before responding, so this
+                    // request can go minutes without response bytes.
+                    const res = await proxy_transport_nodeProxyTransport.fetchLongRequest(`${apiUrl}/rbe/upload`, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({ signedUploadUrl }),
+                    });
+                    if (res.status === 404) {
+                        // A vanished instance and a limbuild that predates the endpoint
+                        // 404 indistinguishably (identical bodies), and neither is the
+                        // RbeUnsupportedError case (the daemon may well support /rbe),
+                        // hence a plain two-cause error.
+                        await res.text().catch(() => undefined);
+                        throw new Error('POST /rbe/upload returned 404: the instance may no longer exist, or its limbuild ' +
+                            'predates RBE upload support. Recreate the instance and retry.');
+                    }
+                    return readJsonResponse(res, 'POST /rbe/upload');
+                };
+                // Build recording is asynchronous on the daemon (it lands moments
+                // after bazel reports success), so the no-build 400 fired right at
+                // build end is as transient as a gateway blip; retry both classes.
+                const retryOn = (err) => isTransientError(err) ||
+                    (isDirectInstanceHttpError(err, 400) && /no successful RBE app build/i.test(err.body));
+                const result = await retryTransient(post, { retryOn });
+                return { ...result, ...(signedDownloadUrl && { signedDownloadUrl }) };
+            },
+            async getActiveRbeBuilds() {
+                const res = await proxy_transport_nodeProxyTransport.fetch(`${apiUrl}/rbe/builds/active`, {
+                    method: 'GET',
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                    },
+                });
+                // readRbeResponse: a 404 here means a limbuild that predates this
+                // route, not a vanished instance (same trap as the other /rbe routes).
+                return readRbeResponse(res, 'GET /rbe/builds/active');
+            },
+            async getRecentRbeBuilds() {
+                const res = await proxy_transport_nodeProxyTransport.fetch(`${apiUrl}/rbe/builds/recent`, {
+                    method: 'GET',
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                    },
+                });
+                // readRbeResponse: a 404 here means a limbuild that predates this
+                // route, not a vanished instance (same trap as the other /rbe routes).
+                return readRbeResponse(res, 'GET /rbe/builds/recent');
+            },
+            waitForRbeBuildEnd(invocationId, opts) {
+                return new Promise((resolve, reject) => {
+                    if (opts?.signal?.aborted) {
+                        reject(new Error(`waiting for build ${invocationId} was aborted`));
+                        return;
+                    }
+                    // Both settle paths close the source: eventsource-client
+                    // auto-reconnects otherwise, which would retry-loop against the
+                    // stream once the daemon removes it.
+                    let settled = false;
+                    const cleanup = () => {
+                        eventSource.close();
+                        opts?.signal?.removeEventListener('abort', onAbort);
+                    };
+                    const settleResolve = (end) => {
+                        if (settled)
+                            return;
+                        settled = true;
+                        cleanup();
+                        resolve(end);
+                    };
+                    const settleReject = (err) => {
+                        if (settled)
+                            return;
+                        settled = true;
+                        cleanup();
+                        reject(err);
+                    };
+                    const onAbort = () => settleReject(new Error(`waiting for build ${invocationId} was aborted`));
+                    const eventSource = createEventSource({
+                        url: `${apiUrl}/exec/${invocationId}/events`,
+                        fetch: sseFetch(proxy_transport_nodeProxyTransport.fetch, (err) => settleReject(new Error(`build event stream for ${invocationId} is unreachable: ${err instanceof Error ? err.message : err}`))),
+                        headers: { Authorization: `Bearer ${token}` },
+                        onMessage: (message) => {
+                            if (message.event !== 'end') {
+                                return; // meta and log frames
+                            }
+                            let end;
+                            try {
+                                end = JSON.parse(message.data);
+                            }
+                            catch (err) {
+                                settleReject(new Error(`invalid build end event for ${invocationId}: ${err}`));
+                                return;
+                            }
+                            settleResolve(end);
+                        },
+                        onDisconnect: () => {
+                            settleReject(new Error(`build event stream for ${invocationId} ended without a terminal event ` +
+                                '(the build may have finished and its live stream been removed)'));
+                        },
+                    });
+                    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+                });
             },
         };
     }
 }
 //# sourceMappingURL=xcode-instances-helpers.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/resources/gradle-instances-helpers.mjs
+
+
+
+
+
+
+// Machine-local or regenerable files that must never reach the build
+// sandbox: local.properties points at the developer's own SDK and would
+// shadow the image's. Only ROOT-level cache/output dirs are defaulted;
+// nested module build/ dirs are the project .gitignore's job (dropping any
+// 'build' segment would silently exclude legitimate packages named build).
+function gradleDefaultIgnore(relativePath) {
+    const trimmed = relativePath.endsWith('/') ? relativePath.slice(0, -1) : relativePath;
+    const segments = trimmed.split('/');
+    if (segments[segments.length - 1] === 'local.properties') {
+        return true;
+    }
+    return segments.length === 1 && (trimmed === '.gradle' || trimmed === '.kotlin' || trimmed === 'build');
+}
+// The method bodies live in a subclass so they can use the protected
+// `_client`. They are grafted onto the generated class below, instead of
+// exporting the subclass, so that generated files need no custom-code patch
+// to swap the class they export and instantiate.
+class GradleInstancesHelpers extends GradleInstances {
+    /**
+     * List the instance's persisted build logs.
+     */
+    listBuildLogs(id, options) {
+        return this._client.get(path_path `/v1/gradle_instances/${id}/build_logs`, options);
+    }
+    async createClient(params) {
+        let apiUrl;
+        let token;
+        if ('instance' in params) {
+            if (!params.instance.status.apiUrl) {
+                throw new Error('Instance not ready: apiUrl is not available');
+            }
+            apiUrl = params.instance.status.apiUrl;
+            token = params.instance.status.token;
+        }
+        else {
+            apiUrl = params.apiUrl;
+            token = params.token;
+        }
+        const log = createDaemonLogger('[GradleInstance]', params.logLevel ?? 'info');
+        const client = this._client;
+        return {
+            async sync(localCodePath, opts) {
+                const { cacheKey, basisCacheDir } = deriveBasisCache(localCodePath, opts?.basisCacheDir);
+                const userIgnore = opts?.ignore;
+                const codeSyncOpts = {
+                    apiUrl,
+                    token,
+                    udid: cacheKey,
+                    install: false,
+                    ignoreFn: await folder_sync_ignore_createIgnoreFn(localCodePath, {
+                        basisCacheDir,
+                        log,
+                        xcodeDefaults: false,
+                        // Honor nested module .gitignore files (app/.gitignore's /build,
+                        // etc.); gradleDefaultIgnore only covers root-level build/.gradle/
+                        // .kotlin, so without this a locally-built project would sync its
+                        // nested build/ artifact trees.
+                        nestedGitignore: true,
+                        additional: userIgnore ? (p) => gradleDefaultIgnore(p) || userIgnore(p) : gradleDefaultIgnore,
+                        ...(opts?.include ? { include: opts.include } : {}),
+                    }),
+                    basisCacheDir,
+                    // Gradle builds are one-shot; no dev-loop watch like xcode.
+                    watch: false,
+                    launchMode: 'ForegroundIfRunning',
+                    log,
+                    syncSymlinks: true,
+                };
+                const result = await folder_sync_syncFolder(localCodePath, codeSyncOpts);
+                const out = {};
+                if (result.bytesSent !== undefined) {
+                    out.bytesSent = result.bytesSent;
+                }
+                return out;
+            },
+            gradlebuild(options) {
+                const request = {
+                    command: 'gradlebuild',
+                    ...(options?.tasks?.length && { tasks: options.tasks }),
+                    ...(options?.projectPath && { projectPath: options.projectPath }),
+                    ...(options?.reactNative && { reactNative: options.reactNative }),
+                    ...(options?.signing && { signing: options.signing }),
+                    ...(options?.webhook && { webhook: options.webhook }),
+                    ...(options?.playstore && { playstore: options.playstore }),
+                };
+                if (options?.upload && 'assetName' in options.upload) {
+                    const requestPromise = mintAssetUploadUrls(client.assets, options.upload.assetName).then((asset) => {
+                        request.signedUploadUrl = asset.signedUploadUrl;
+                        request.additionalMetadata = { signedDownloadUrl: asset.signedDownloadUrl };
+                        return request;
+                    });
+                    return exec_client_exec(requestPromise, { apiUrl, token, log });
+                }
+                if (options?.upload && 'signedUploadUrl' in options.upload) {
+                    request.signedUploadUrl = options.upload.signedUploadUrl;
+                }
+                return exec_client_exec(request, { apiUrl, token, log });
+            },
+        };
+    }
+}
+GradleInstances.prototype.listBuildLogs = GradleInstancesHelpers.prototype.listBuildLogs;
+GradleInstances.prototype.createClient = GradleInstancesHelpers.prototype.createClient;
+//# sourceMappingURL=gradle-instances-helpers.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/resources/index.mjs
 // File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
 
 
 
+
+
+
+
+// Side-effect import: grafts the createClient/listBuildLogs helpers onto the
+// generated GradleInstances class. The type-only re-export below is erased at
+// runtime, so it would not load the module on its own.
 
 //# sourceMappingURL=index.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/internal/utils/env.mjs
@@ -83566,6 +89059,9 @@ var _Limrun_instances, _a, _Limrun_encoder, _Limrun_baseURLOverridden;
 
 
 
+
+
+
 /**
  * API Client for interfacing with the Limrun API.
  */
@@ -83589,6 +89085,9 @@ class Limrun {
         this.assets = new Assets(this);
         this.iosInstances = new IosInstances(this);
         this.xcodeInstances = new XcodeInstances(this);
+        this.gradleInstances = new GradleInstances(this);
+        this.analytics = new Analytics(this);
+        this.scopedTokens = new ScopedTokens(this);
         const options = {
             apiKey,
             ...opts,
@@ -83608,6 +89107,17 @@ class Limrun {
         this.maxRetries = options.maxRetries ?? 2;
         this.fetch = options.fetch ?? getDefaultFetch();
         __classPrivateFieldSet(this, _Limrun_encoder, FallbackEncoder, "f");
+        const customHeadersEnv = readEnv('LIMRUN_CUSTOM_HEADERS');
+        if (customHeadersEnv) {
+            const parsed = {};
+            for (const line of customHeadersEnv.split('\n')) {
+                const colon = line.indexOf(':');
+                if (colon >= 0) {
+                    parsed[line.substring(0, colon).trim()] = line.substring(colon + 1).trim();
+                }
+            }
+            options.defaultHeaders = { ...parsed, ...options.defaultHeaders };
+        }
         this._options = options;
         this.apiKey = apiKey;
     }
@@ -83963,8 +89473,16 @@ class Limrun {
         //       would capture all request options, and cause a memory leak.
         return () => controller.abort();
     }
-    buildBody({ options: { body, headers: rawHeaders } }) {
+    buildBody({ options }) {
+        const { body, headers: rawHeaders } = options;
         if (!body) {
+            // A resource method always passes a `body` key when its operation defines a
+            // request body, even if the caller omitted an optional body param. Keep the
+            // content-type for those, and only elide it for operations with no body at
+            // all (e.g. GET/DELETE).
+            if (body == null && 'body' in options) {
+                return __classPrivateFieldGet(this, _Limrun_encoder, "f").call(this, { body, headers: buildHeaders([rawHeaders]) });
+            }
             return { bodyHeaders: undefined, body: undefined };
         }
         const headers = buildHeaders([rawHeaders]);
@@ -84026,37 +89544,10 @@ Limrun.AndroidInstances = AndroidInstances;
 Limrun.Assets = Assets;
 Limrun.IosInstances = IosInstances;
 Limrun.XcodeInstances = XcodeInstances;
+Limrun.GradleInstances = GradleInstances;
+Limrun.Analytics = Analytics;
+Limrun.ScopedTokens = ScopedTokens;
 //# sourceMappingURL=client.mjs.map
-// EXTERNAL MODULE: ./node_modules/ws/lib/stream.js
-var stream = __nccwpck_require__(1650);
-// EXTERNAL MODULE: ./node_modules/ws/lib/extension.js
-var extension = __nccwpck_require__(1335);
-// EXTERNAL MODULE: ./node_modules/ws/lib/permessage-deflate.js
-var permessage_deflate = __nccwpck_require__(4376);
-// EXTERNAL MODULE: ./node_modules/ws/lib/receiver.js
-var receiver = __nccwpck_require__(893);
-// EXTERNAL MODULE: ./node_modules/ws/lib/sender.js
-var sender = __nccwpck_require__(7389);
-// EXTERNAL MODULE: ./node_modules/ws/lib/subprotocol.js
-var subprotocol = __nccwpck_require__(3332);
-// EXTERNAL MODULE: ./node_modules/ws/lib/websocket.js
-var websocket = __nccwpck_require__(6681);
-// EXTERNAL MODULE: ./node_modules/ws/lib/websocket-server.js
-var websocket_server = __nccwpck_require__(129);
-;// CONCATENATED MODULE: ./node_modules/ws/wrapper.mjs
-
-
-
-
-
-
-
-
-
-
-
-/* harmony default export */ const wrapper = ((/* unused pure expression or super */ null && (WebSocket)));
-
 ;// CONCATENATED MODULE: external "node:child_process"
 const external_node_child_process_namespaceObject = require("node:child_process");
 ;// CONCATENATED MODULE: external "stream/promises"
@@ -84067,7 +89558,7 @@ const promises_namespaceObject = require("stream/promises");
 
 
 
-async function download_file_downloadFileToLocalPath(url, token, localPath) {
+async function download_file_downloadFileToLocalPath(url, token, localPath, onProgress) {
     const maxRetries = 3;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         const response = await nodeProxyTransport.fetch(url, {
@@ -84088,589 +89579,552 @@ async function download_file_downloadFileToLocalPath(url, token, localPath) {
             throw new Error('Download failed: response body is missing');
         }
         await fs.promises.mkdir(path.dirname(localPath), { recursive: true });
-        await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(localPath));
+        const source = Readable.fromWeb(response.body);
+        if (onProgress) {
+            const totalBytes = Number(response.headers.get('content-length') ?? 0);
+            let downloadedBytes = 0;
+            source.on('data', (chunk) => {
+                downloadedBytes += chunk.length;
+                onProgress(downloadedBytes, totalBytes);
+            });
+        }
+        await pipeline(source, fs.createWriteStream(localPath));
         return;
     }
 }
 //# sourceMappingURL=download-file.mjs.map
-// EXTERNAL MODULE: external "net"
-var external_net_ = __nccwpck_require__(9278);
-;// CONCATENATED MODULE: ./node_modules/@limrun/api/tunnel.mjs
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/internal/seed-reconstruct.mjs
 
 
 
 
-/**
- * Starts a persistent TCP → WebSocket proxy.
- *
- * The function creates a local TCP server that listens on an ephemeral port on
- * 127.0.0.1. When a TCP client connects, it forwards all traffic between that
- * client and `remoteURL` through an authenticated WebSocket. The server remains
- * active even after the client disconnects, allowing reconnection without
- * recreating the tunnel.
- *
- * @param remoteURL Remote WebSocket endpoint (e.g. wss://example.com/instance)
- * @param token     Bearer token sent as `Authorization` header
- * @param hostname  Optional IP address to listen on. Default is 127.0.0.1
- * @param port      Optional port number to listen on. Default is to ask Node.js
- *                  to find an available non-privileged port.
- * @param options   Optional reconnection configuration
- */
-async function tunnel_startTcpTunnel(remoteURL, token, hostname, port, options) {
-    const mode = options?.mode ?? 'singleton';
-    if (mode === 'multiplexed') {
-        return startMultiplexedTcpTunnel(remoteURL, token, hostname, port, options);
-    }
-    return startSingletonTcpTunnel(remoteURL, token, hostname, port, options);
+
+const SIGNATURE_VERSION = 1;
+const STRONG_HASH_HEX_LENGTH = 32;
+const SCAN_CHUNK_SIZE = (/* unused pure expression or super */ null && (1024 * 1024));
+const MAX_ALIGNED_MISS_BYTES = (/* unused pure expression or super */ null && (32 * 1024 * 1024));
+const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
+const STRONG_HASH_PATTERN = /^[0-9a-f]{32}$/i;
+function strongHash(buffer) {
+    return crypto.createHash('sha256').update(buffer).digest('hex').slice(0, STRONG_HASH_HEX_LENGTH);
 }
-/**
- * Singleton mode: Single TCP connection forwarded to WebSocket
- */
-async function startSingletonTcpTunnel(remoteURL, token, hostname, port, options) {
-    const maxReconnectAttempts = options?.maxReconnectAttempts ?? 6;
-    const reconnectDelay = options?.reconnectDelay ?? 1000;
-    const maxReconnectDelay = options?.maxReconnectDelay ?? 30000;
-    const logLevel = options?.logLevel ?? 'info';
-    const logger = {
-        debug: (...args) => {
-            if (logLevel === 'debug')
-                console.log('[Tunnel]', ...args);
-        },
-        info: (...args) => {
-            if (logLevel === 'info' || logLevel === 'debug')
-                console.log('[Tunnel]', ...args);
-        },
-        warn: (...args) => {
-            if (logLevel === 'warn' || logLevel === 'info' || logLevel === 'debug')
-                console.warn('[Tunnel]', ...args);
-        },
-        error: (...args) => {
-            if (logLevel !== 'none')
-                console.error('[Tunnel]', ...args);
-        },
+function blockSpan(signature, index) {
+    const offset = index * signature.blockSize;
+    return {
+        offset,
+        length: Math.min(signature.blockSize, signature.fileSize - offset),
     };
-    return new Promise((resolve, reject) => {
-        const server = net.createServer();
-        let ws;
-        let pingInterval;
-        let reconnectTimeout;
-        let reconnectAttempts = 0;
-        let intentionalDisconnect = false;
-        let tcpSocket;
-        let connectionState = 'connecting';
-        let sessionId;
-        let lastError;
-        const stateChangeCallbacks = new Set();
-        const updateConnectionState = (newState) => {
-            if (connectionState !== newState) {
-                connectionState = newState;
-                logger.debug(`Connection state changed to: ${newState}`);
-                stateChangeCallbacks.forEach((callback) => {
-                    try {
-                        callback(newState);
-                    }
-                    catch (err) {
-                        logger.error('Error in connection state callback:', err);
-                    }
-                });
-            }
-        };
-        const cleanup = () => {
-            if (reconnectTimeout) {
-                clearTimeout(reconnectTimeout);
-                reconnectTimeout = undefined;
-            }
-            if (pingInterval) {
-                clearInterval(pingInterval);
-                pingInterval = undefined;
-            }
-            if (ws) {
-                ws.removeAllListeners();
-                if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-                    ws.close(1000, 'close');
-                }
-                ws = undefined;
-            }
-        };
-        const close = () => {
-            intentionalDisconnect = true;
-            cleanup();
-            updateConnectionState('disconnected');
-            if (tcpSocket && !tcpSocket.destroyed) {
-                tcpSocket.destroy();
-            }
-            if (server.listening) {
-                server.close();
-            }
-        };
-        const scheduleReconnect = () => {
-            if (intentionalDisconnect) {
-                logger.debug('Skipping reconnection (intentional disconnect)');
-                return;
-            }
-            if (tunnel_isNonRetryableError(lastError ?? '')) {
-                logger.error(`Skipping reconnection (non-retryable error): ${lastError}`);
-                return;
-            }
-            if (!tcpSocket || tcpSocket.destroyed) {
-                logger.debug('Skipping reconnection (TCP socket closed)');
-                return;
-            }
-            if (reconnectAttempts >= maxReconnectAttempts) {
-                logger.error(`Max reconnection attempts (${maxReconnectAttempts}) reached. Closing tunnel.`, lastError ? `Last error: ${lastError}` : '');
-                close();
-                return;
-            }
-            const currentDelay = Math.min(reconnectDelay * Math.pow(2, reconnectAttempts), maxReconnectDelay);
-            reconnectAttempts++;
-            logger.debug(`Scheduling reconnection attempt ${reconnectAttempts} in ${currentDelay}ms...`);
-            updateConnectionState('reconnecting');
-            reconnectTimeout = setTimeout(() => {
-                logger.debug(`Attempting to reconnect (attempt ${reconnectAttempts})...`);
-                setupWebSocket();
-            }, currentDelay);
-        };
-        const setupWebSocket = () => {
-            if (!tcpSocket || tcpSocket.destroyed) {
-                logger.error('Cannot setup WebSocket: TCP socket is closed');
-                return;
-            }
-            cleanup();
-            updateConnectionState('connecting');
-            // Append sessionId as query parameter for server-side session persistence
-            const url = new URL(remoteURL);
-            if (sessionId) {
-                url.searchParams.set('sessionId', sessionId);
-            }
-            const proxyAgent = nodeProxyTransport.getWebSocketAgent(url.toString());
-            ws = new WebSocket(url.toString(), {
-                headers: { Authorization: `Bearer ${token}` },
-                ...(proxyAgent ? { agent: proxyAgent } : {}),
-                perMessageDeflate: false,
-            });
-            ws.on('error', (err) => {
-                const errMessage = err.message || String(err);
-                lastError = errMessage;
-                logger.debug('WebSocket error:', errMessage);
-            });
-            ws.on('close', (code, reason) => {
-                if (pingInterval) {
-                    clearInterval(pingInterval);
-                    pingInterval = undefined;
-                }
-                const shouldReconnect = !intentionalDisconnect &&
-                    !tunnel_isNonRetryableError(lastError ?? '') &&
-                    connectionState !== 'disconnected';
-                updateConnectionState('disconnected');
-                logger.debug(`WebSocket disconnected (code=${code}, reason=${reason.toString()})`);
-                // Pause TCP socket to apply backpressure - TCP will handle buffering
-                if (tcpSocket && !tcpSocket.destroyed && !tcpSocket.isPaused()) {
-                    logger.debug('Pausing TCP socket (applying backpressure)');
-                    tcpSocket.pause();
-                }
-                if (shouldReconnect && tcpSocket && !tcpSocket.destroyed) {
-                    scheduleReconnect();
-                }
-                else if (tunnel_isNonRetryableError(lastError ?? '')) {
-                    // Close entire tunnel on non-retryable errors (not just TCP socket)
-                    // This prevents adb from reconnecting and triggering the same error
-                    logger.error(`Closing tunnel due to non-retryable error: ${lastError}`);
-                    close();
-                }
-            });
-            ws.on('open', () => {
-                const socket = ws;
-                logger.debug('WebSocket connected');
-                reconnectAttempts = 0;
-                lastError = undefined;
-                updateConnectionState('connected');
-                pingInterval = setInterval(() => {
-                    if (socket.readyState === WebSocket.OPEN) {
-                        socket.ping();
-                    }
-                }, 30000);
-                // Resume TCP socket - queued data will flow through
-                if (tcpSocket && tcpSocket.isPaused()) {
-                    logger.debug('Resuming TCP socket (releasing backpressure)');
-                    tcpSocket.resume();
-                }
-                // TCP → WS: Forward data directly
-                const onTcpData = (chunk) => {
-                    if (socket.readyState === WebSocket.OPEN) {
-                        socket.send(chunk);
-                    }
-                    // If WebSocket is not ready, data will queue in TCP buffers (backpressure)
-                };
-                // Remove old listener if exists and add new one
-                tcpSocket.removeListener('data', onTcpData);
-                tcpSocket.on('data', onTcpData);
-                // WS → TCP
-                socket.on('message', (data) => {
-                    if (tcpSocket && !tcpSocket.destroyed) {
-                        tcpSocket.write(data);
-                    }
-                });
-            });
-        };
-        // TCP server error
-        server.once('error', (err) => {
-            close();
-            reject(new Error(`TCP server error: ${err.message}`));
-        });
-        const getConnectionState = () => {
-            return connectionState;
-        };
-        const onConnectionStateChange = (callback) => {
-            stateChangeCallbacks.add(callback);
-            return () => {
-                stateChangeCallbacks.delete(callback);
-            };
-        };
-        // Listening
-        server.once('listening', () => {
-            const address = server.address();
-            if (!address || typeof address === 'string') {
-                close();
-                return reject(new Error('Failed to obtain listening address'));
-            }
-            resolve({
-                address,
-                close,
-                getConnectionState,
-                onConnectionStateChange,
-            });
-        });
-        // Helper to clean up current connection but keep server alive
-        const cleanupConnection = () => {
-            cleanup();
-            updateConnectionState('disconnected');
-            if (tcpSocket && !tcpSocket.destroyed) {
-                tcpSocket.destroy();
-                tcpSocket = undefined;
-            }
-            // Reset reconnection state for next connection
-            reconnectAttempts = 0;
-            intentionalDisconnect = false;
-            sessionId = undefined;
-            lastError = undefined;
-            logger.debug('Connection cleaned up, ready for new TCP connection');
-        };
-        // On TCP connection (can happen multiple times)
-        server.on('connection', (socket) => {
-            // If there's already an active connection, reject the new one
-            if (tcpSocket && !tcpSocket.destroyed) {
-                logger.debug('Rejecting new TCP connection - already have an active connection');
-                socket.destroy();
-                return;
-            }
-            // Generate a new sessionId for this TCP connection.
-            // This ID persists across WebSocket reconnects, allowing the server
-            // to associate reconnecting clients with their existing ADB session.
-            sessionId = crypto.randomUUID();
-            logger.debug('TCP client connected', 'sessionId', sessionId);
-            tcpSocket = socket;
-            // TCP socket handlers
-            tcpSocket.on('close', () => {
-                logger.debug('TCP socket closed by client');
-                cleanupConnection();
-            });
-            tcpSocket.on('error', (err) => {
-                logger.error('TCP socket error:', err);
-                cleanupConnection();
-            });
-            // Start WebSocket connection
-            setupWebSocket();
-        });
-        // Start listening
-        server.listen(port, hostname);
+}
+async function seed_reconstruct_sha256FileHex(filePath) {
+    return await new Promise((resolve, reject) => {
+        const hash = crypto.createHash('sha256');
+        const stream = fs.createReadStream(filePath);
+        stream.on('data', (chunk) => hash.update(chunk));
+        stream.on('error', reject);
+        stream.on('end', () => resolve(hash.digest('hex')));
     });
 }
-/**
- * Multiplexed mode: Multiple TCP connections multiplexed over a single WebSocket
- *
- * Each TCP connection is assigned a unique 32-bit connection ID. All data sent
- * to the WebSocket is prefixed with a 4-byte big-endian header containing the
- * connection ID. The server responds with data prefixed with the same header.
- *
- * A close signal for a connection is indicated by sending a header-only packet
- * (4 bytes with no payload) for that connection ID.
- */
-async function startMultiplexedTcpTunnel(remoteURL, token, hostname, port, options) {
-    const logLevel = options?.logLevel ?? 'info';
-    const logger = {
-        debug: (...args) => {
-            if (logLevel === 'debug')
-                console.log('[Tunnel:Mux]', ...args);
-        },
-        info: (...args) => {
-            if (logLevel === 'info' || logLevel === 'debug')
-                console.log('[Tunnel:Mux]', ...args);
-        },
-        warn: (...args) => {
-            if (logLevel === 'warn' || logLevel === 'info' || logLevel === 'debug')
-                console.warn('[Tunnel:Mux]', ...args);
-        },
-        error: (...args) => {
-            if (logLevel !== 'none')
-                console.error('[Tunnel:Mux]', ...args);
-        },
+function weakRollingChecksum(buffer) {
+    let a = 0;
+    let b = 0;
+    for (let i = 0; i < buffer.byteLength; i++) {
+        const value = buffer[i];
+        a = (a + value) & 0xffff;
+        b = (b + (buffer.byteLength - i) * value) & 0xffff;
+    }
+    return b * 0x10000 + a;
+}
+function validateSignature(value, expectedSha256) {
+    if (!value || typeof value !== 'object') {
+        throw new Error('Invalid seed signature: expected an object');
+    }
+    const candidate = value;
+    if (candidate.version !== SIGNATURE_VERSION) {
+        throw new Error(`Unsupported seed signature version: ${String(candidate.version)}`);
+    }
+    if (!Number.isSafeInteger(candidate.blockSize) || candidate.blockSize <= 0) {
+        throw new Error('Invalid seed signature blockSize');
+    }
+    if (!Number.isSafeInteger(candidate.fileSize) || candidate.fileSize < 0) {
+        throw new Error('Invalid seed signature fileSize');
+    }
+    if (typeof candidate.sha256 !== 'string' ||
+        !SHA256_PATTERN.test(candidate.sha256) ||
+        candidate.sha256.toLowerCase() !== expectedSha256.toLowerCase()) {
+        throw new Error('Seed signature sha256 does not match the requested seed');
+    }
+    if (!Array.isArray(candidate.blocks)) {
+        throw new Error('Invalid seed signature blocks');
+    }
+    const expectedBlocks = Math.ceil(candidate.fileSize / candidate.blockSize);
+    if (candidate.blocks.length !== expectedBlocks) {
+        throw new Error(`Invalid seed signature block count: got ${candidate.blocks.length}, expected ${expectedBlocks}`);
+    }
+    const blocks = candidate.blocks.map((block, index) => {
+        if (!block ||
+            !Number.isInteger(block.w) ||
+            block.w < 0 ||
+            block.w > 0xffffffff ||
+            typeof block.s !== 'string' ||
+            !STRONG_HASH_PATTERN.test(block.s)) {
+            throw new Error(`Invalid seed signature block at index ${index}`);
+        }
+        return { w: block.w, s: block.s.toLowerCase() };
+    });
+    return {
+        version: candidate.version,
+        blockSize: candidate.blockSize,
+        fileSize: candidate.fileSize,
+        sha256: candidate.sha256.toLowerCase(),
+        blocks,
     };
-    return new Promise((resolve, reject) => {
-        const server = net.createServer();
-        // Map of connection ID to TCP socket
-        const connections = new Map();
-        // Counter for generating unique connection IDs
-        let nextConnId = 1;
-        let ws;
-        let pingInterval;
-        let intentionalDisconnect = false;
-        let connectionState = 'connecting';
-        const stateChangeCallbacks = new Set();
-        const updateConnectionState = (newState) => {
-            if (connectionState !== newState) {
-                connectionState = newState;
-                logger.debug(`Connection state changed to: ${newState}`);
-                stateChangeCallbacks.forEach((callback) => {
-                    try {
-                        callback(newState);
-                    }
-                    catch (err) {
-                        logger.error('Error in connection state callback:', err);
-                    }
-                });
-            }
-        };
-        const cleanupWebSocket = () => {
-            if (pingInterval) {
-                clearInterval(pingInterval);
-                pingInterval = undefined;
-            }
-            if (ws) {
-                ws.removeAllListeners();
-                if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-                    ws.close(1000, 'close');
+}
+async function fetchSeedSignature(signatureUrl, token, expectedSha256) {
+    const response = await nodeProxyTransport.fetch(signatureUrl, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+        const body = await response.text();
+        throw new Error(`Seed signature download failed: ${response.status} ${body}`);
+    }
+    return validateSignature(await response.json(), expectedSha256);
+}
+async function readExactly(handle, buffer, length, position) {
+    let offset = 0;
+    while (offset < length) {
+        const { bytesRead } = await handle.read(buffer, offset, length - offset, position + offset);
+        if (bytesRead <= 0) {
+            throw new Error(`Unexpected EOF at offset ${position + offset}`);
+        }
+        offset += bytesRead;
+    }
+}
+async function scanSourceForFullBlocks(source, candidatesByWeak, signature, matches, unmatched) {
+    const blockLength = signature.blockSize;
+    const handle = await fs.promises.open(source.path, 'r');
+    try {
+        if (source.size < blockLength || unmatched.size === 0) {
+            return;
+        }
+        const ring = Buffer.allocUnsafe(blockLength);
+        await readExactly(handle, ring, blockLength, 0);
+        let a = 0;
+        let b = 0;
+        for (let i = 0; i < blockLength; i++) {
+            const value = ring[i];
+            a = (a + value) & 0xffff;
+            b = (b + (blockLength - i) * value) & 0xffff;
+        }
+        let ringPosition = 0;
+        let sourceOffset = 0;
+        let candidateBuffer;
+        const confirmCandidate = async (candidateIndexes) => {
+            candidateBuffer ?? (candidateBuffer = Buffer.allocUnsafe(blockLength));
+            await readExactly(handle, candidateBuffer, blockLength, sourceOffset);
+            const strong = strongHash(candidateBuffer);
+            for (const index of candidateIndexes) {
+                if (unmatched.has(index) && signature.blocks[index].s === strong) {
+                    matches.set(index, { sourcePath: source.path, sourceOffset });
+                    unmatched.delete(index);
                 }
-                ws = undefined;
             }
         };
-        const closeAllConnections = () => {
-            for (const [connId, socket] of connections) {
-                logger.debug(`Closing TCP connection ${connId}`);
-                if (!socket.destroyed) {
-                    socket.destroy();
+        let candidateIndexes = candidatesByWeak.get(b * 0x10000 + a);
+        if (candidateIndexes?.some((index) => unmatched.has(index))) {
+            await confirmCandidate(candidateIndexes);
+        }
+        const incoming = Buffer.allocUnsafe(SCAN_CHUNK_SIZE);
+        let readPosition = blockLength;
+        while (readPosition < source.size && unmatched.size > 0) {
+            const requested = Math.min(incoming.byteLength, source.size - readPosition);
+            const { bytesRead } = await handle.read(incoming, 0, requested, readPosition);
+            if (bytesRead <= 0) {
+                break;
+            }
+            for (let i = 0; i < bytesRead && unmatched.size > 0; i++) {
+                const outgoingValue = ring[ringPosition];
+                const incomingValue = incoming[i];
+                ring[ringPosition] = incomingValue;
+                ringPosition++;
+                if (ringPosition === blockLength) {
+                    ringPosition = 0;
+                }
+                a = (a - outgoingValue + incomingValue) & 0xffff;
+                b = (b - ((blockLength * outgoingValue) & 0xffff) + a) & 0xffff;
+                sourceOffset++;
+                candidateIndexes = candidatesByWeak.get(b * 0x10000 + a);
+                if (candidateIndexes?.some((index) => unmatched.has(index))) {
+                    await confirmCandidate(candidateIndexes);
                 }
             }
-            connections.clear();
-        };
-        const close = () => {
-            intentionalDisconnect = true;
-            cleanupWebSocket();
-            closeAllConnections();
-            updateConnectionState('disconnected');
-            if (server.listening) {
-                server.close();
-            }
-        };
-        // Send close signal for a connection (header-only packet)
-        const sendCloseSignal = (connId) => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                const header = encodeConnectionHeader(connId);
-                ws.send(header);
-                logger.debug(`Sent close signal for connection ${connId}`);
-            }
-        };
-        // Remove a connection from tracking
-        const removeConnection = (connId) => {
-            const socket = connections.get(connId);
-            if (socket) {
-                if (!socket.destroyed) {
-                    socket.destroy();
+            readPosition += bytesRead;
+        }
+    }
+    finally {
+        await handle.close();
+    }
+}
+async function existingSourceFiles(sourcePaths) {
+    const sources = [];
+    for (const sourcePath of sourcePaths) {
+        const stat = await fs.promises.stat(sourcePath).catch(() => undefined);
+        if (stat?.isFile()) {
+            sources.push({ path: sourcePath, size: stat.size });
+        }
+    }
+    return sources;
+}
+async function matchAlignedBlocks(sources, signature, matches) {
+    for (const source of sources) {
+        const handle = await fs.promises.open(source.path, 'r');
+        const block = Buffer.allocUnsafe(signature.blockSize);
+        try {
+            for (let index = 0; index < signature.blocks.length; index++) {
+                if (matches.has(index)) {
+                    continue;
                 }
-                connections.delete(connId);
-                logger.debug(`Removed connection ${connId}`);
+                const span = blockSpan(signature, index);
+                if (span.offset + span.length > source.size) {
+                    continue;
+                }
+                await readExactly(handle, block, span.length, span.offset);
+                if (strongHash(block.subarray(0, span.length)) === signature.blocks[index].s) {
+                    matches.set(index, { sourcePath: source.path, sourceOffset: span.offset });
+                }
             }
-        };
-        const setupWebSocket = () => {
-            return new Promise((resolveWs, rejectWs) => {
-                cleanupWebSocket();
-                updateConnectionState('connecting');
-                // Build URL with mode=multiplexed query parameter
-                const url = new URL(remoteURL);
-                url.searchParams.set('mode', 'multiplexed');
-                logger.debug(`Connecting WebSocket to: ${url.toString()}`);
-                const proxyAgent = nodeProxyTransport.getWebSocketAgent(url.toString());
-                ws = new WebSocket(url.toString(), {
-                    headers: { Authorization: `Bearer ${token}` },
-                    ...(proxyAgent ? { agent: proxyAgent } : {}),
-                    perMessageDeflate: false,
-                });
-                ws.on('error', (err) => {
-                    const errMessage = err.message || String(err);
-                    logger.error('WebSocket error:', errMessage, err.code || '');
-                    rejectWs(err);
-                });
-                ws.on('close', (code, reason) => {
-                    if (pingInterval) {
-                        clearInterval(pingInterval);
-                        pingInterval = undefined;
-                    }
-                    updateConnectionState('disconnected');
-                    logger.debug(`WebSocket disconnected (code=${code}, reason=${reason.toString()})`);
-                    // Close all TCP connections when WebSocket closes
-                    closeAllConnections();
-                });
-                ws.on('open', () => {
-                    const socket = ws;
-                    logger.debug('WebSocket connected');
-                    updateConnectionState('connected');
-                    pingInterval = setInterval(() => {
-                        if (socket.readyState === WebSocket.OPEN) {
-                            socket.ping();
-                        }
-                    }, 30000);
-                    // WS → TCP: Demultiplex incoming data
-                    socket.on('message', (data) => {
-                        const buffer = data;
-                        logger.debug(`WS→TCP raw message: ${buffer.length} bytes`);
-                        if (buffer.length < 4) {
-                            logger.error('Received binary frame shorter than 4 bytes; dropping');
-                            return;
-                        }
-                        const connId = decodeConnectionHeader(buffer);
-                        const payload = buffer.subarray(4);
-                        // Close signal (header only, no payload)
-                        if (payload.length === 0) {
-                            logger.debug(`Received close signal for connection ${connId}`);
-                            removeConnection(connId);
-                            return;
-                        }
-                        logger.debug(`WS→TCP [conn=${connId}] ${payload.length} bytes: ${payload
-                            .subarray(0, Math.min(200, payload.length))
-                            .toString('utf8')
-                            .replace(/[\x00-\x1f]/g, '.')}`);
-                        const tcpSocket = connections.get(connId);
-                        if (tcpSocket && !tcpSocket.destroyed) {
-                            tcpSocket.write(payload);
-                        }
-                        else {
-                            logger.debug(`Received data for unknown/closed connection ${connId}`);
-                        }
-                    });
-                    // WebSocket is now ready - resolve the promise
-                    resolveWs();
-                });
+        }
+        finally {
+            await handle.close();
+        }
+    }
+}
+async function matchTrailingPartialBlock(sources, signature, matches) {
+    if (signature.fileSize === 0 || signature.fileSize % signature.blockSize === 0) {
+        return;
+    }
+    const index = signature.blocks.length - 1;
+    if (matches.has(index)) {
+        return;
+    }
+    const span = blockSpan(signature, index);
+    const expectedStrongHash = signature.blocks[index].s;
+    const block = Buffer.allocUnsafe(span.length);
+    for (const source of sources) {
+        if (source.size < span.length) {
+            continue;
+        }
+        const sourceOffset = source.size - span.length;
+        if (sourceOffset === span.offset) {
+            continue; // The aligned pass already checked this offset.
+        }
+        const handle = await fs.promises.open(source.path, 'r');
+        try {
+            await readExactly(handle, block, span.length, sourceOffset);
+            if (strongHash(block) === expectedStrongHash) {
+                matches.set(index, { sourcePath: source.path, sourceOffset });
+                return;
+            }
+        }
+        finally {
+            await handle.close();
+        }
+    }
+}
+function shouldSkipRollingScan(signature, matches) {
+    let missingBytes = 0;
+    for (let index = 0; index < signature.blocks.length; index++) {
+        if (!matches.has(index)) {
+            missingBytes += blockSpan(signature, index).length;
+        }
+    }
+    const matchRatio = signature.blocks.length === 0 ? 1 : matches.size / signature.blocks.length;
+    return matchRatio >= 0.8 && missingBytes <= MAX_ALIGNED_MISS_BYTES;
+}
+async function matchShiftedFullBlocks(sources, signature, matches) {
+    const fullBlockCount = Math.floor(signature.fileSize / signature.blockSize);
+    const unmatched = new Set();
+    const candidatesByWeak = new Map();
+    for (let index = 0; index < fullBlockCount; index++) {
+        if (matches.has(index)) {
+            continue;
+        }
+        unmatched.add(index);
+        const weak = signature.blocks[index].w;
+        const candidates = candidatesByWeak.get(weak) ?? [];
+        candidates.push(index);
+        candidatesByWeak.set(weak, candidates);
+    }
+    for (const source of sources) {
+        if (unmatched.size === 0) {
+            return;
+        }
+        await scanSourceForFullBlocks(source, candidatesByWeak, signature, matches, unmatched);
+    }
+}
+async function findSeedBlockMatches(sourcePaths, signature) {
+    const sources = await existingSourceFiles(sourcePaths);
+    const matches = new Map();
+    await matchAlignedBlocks(sources, signature, matches);
+    await matchTrailingPartialBlock(sources, signature, matches);
+    if (!shouldSkipRollingScan(signature, matches)) {
+        await matchShiftedFullBlocks(sources, signature, matches);
+    }
+    return matches;
+}
+function missingSeedRanges(signature, matches) {
+    const ranges = [];
+    let startBlock;
+    for (let index = 0; index <= signature.blocks.length; index++) {
+        const missing = index < signature.blocks.length && !matches.has(index);
+        if (missing && startBlock === undefined) {
+            startBlock = index;
+        }
+        else if (!missing && startBlock !== undefined) {
+            const first = blockSpan(signature, startBlock);
+            const last = blockSpan(signature, index - 1);
+            ranges.push({
+                start: first.offset,
+                end: last.offset + last.length - 1,
             });
-        };
-        // TCP server error
-        server.once('error', (err) => {
-            close();
-            reject(new Error(`TCP server error: ${err.message}`));
-        });
-        const getConnectionState = () => {
-            return connectionState;
-        };
-        const onConnectionStateChange = (callback) => {
-            stateChangeCallbacks.add(callback);
-            return () => {
-                stateChangeCallbacks.delete(callback);
-            };
-        };
-        // Listening
-        server.once('listening', async () => {
-            const address = server.address();
-            if (!address || typeof address === 'string') {
-                close();
-                return reject(new Error('Failed to obtain listening address'));
+            startBlock = undefined;
+        }
+    }
+    return ranges;
+}
+async function copyMatchedBlocks(output, signature, matches) {
+    const sourceHandles = new Map();
+    try {
+        for (const [index, match] of matches) {
+            let source = sourceHandles.get(match.sourcePath);
+            if (!source) {
+                source = await fs.promises.open(match.sourcePath, 'r');
+                sourceHandles.set(match.sourcePath, source);
             }
-            logger.debug(`Multiplexed tunnel listening on ${address.address}:${address.port}`);
-            // Start WebSocket connection and wait for it to be ready
-            try {
-                await setupWebSocket();
-                logger.debug('WebSocket ready, tunnel fully initialized');
-                resolve({
-                    address,
-                    close,
-                    getConnectionState,
-                    onConnectionStateChange,
-                });
-            }
-            catch (err) {
-                close();
-                reject(new Error(`Failed to establish WebSocket connection: ${err}`));
-            }
-        });
-        // On TCP connection - allow multiple connections in multiplexed mode
-        server.on('connection', (socket) => {
-            // Assign a unique connection ID
-            const connId = nextConnId++;
-            // Wrap around at 32-bit max to stay within uint32 range
-            if (nextConnId > 0xffffffff) {
-                nextConnId = 1;
-            }
-            connections.set(connId, socket);
-            logger.debug(`New TCP connection ${connId} from ${socket.remoteAddress}:${socket.remotePort}, WS state=${ws?.readyState}, total connections=${connections.size}`);
-            // TCP → WS: Forward data with connection ID header
-            socket.on('data', (chunk) => {
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    const header = encodeConnectionHeader(connId);
-                    const framed = Buffer.concat([header, chunk]);
-                    logger.debug(`TCP→WS [conn=${connId}] ${chunk.length} bytes: ${chunk
-                        .subarray(0, Math.min(200, chunk.length))
-                        .toString('utf8')
-                        .replace(/[\x00-\x1f]/g, '.')}`);
-                    ws.send(framed, (err) => {
-                        if (err) {
-                            logger.error(`TCP→WS [conn=${connId}] send error: ${err.message}`);
-                        }
-                    });
-                }
-                else {
-                    logger.debug(`TCP→WS [conn=${connId}] WS not open (state=${ws?.readyState}), dropping ${chunk.length} bytes`);
-                }
-                // If WebSocket is not ready, data will queue in TCP buffers (backpressure)
+            const span = blockSpan(signature, index);
+            const block = Buffer.allocUnsafe(span.length);
+            await readExactly(source, block, span.length, match.sourceOffset);
+            await writeExactly(output, block, span.offset);
+        }
+    }
+    finally {
+        await Promise.all([...sourceHandles.values()].map((handle) => handle.close()));
+    }
+}
+async function writeExactly(handle, buffer, position) {
+    let offset = 0;
+    while (offset < buffer.byteLength) {
+        const { bytesWritten } = await handle.write(buffer, offset, buffer.byteLength - offset, position + offset);
+        if (bytesWritten <= 0) {
+            throw new Error(`Unable to write reconstructed seed at offset ${position + offset}`);
+        }
+        offset += bytesWritten;
+    }
+}
+async function downloadRange(seedUrl, token, range, fileSize, output, reportBytes) {
+    const response = await nodeProxyTransport.fetch(seedUrl, {
+        method: 'GET',
+        headers: {
+            Authorization: `Bearer ${token}`,
+            Range: `bytes=${range.start}-${range.end}`,
+        },
+    });
+    if (response.status !== 206 || !response.body) {
+        const body = await response.text();
+        throw new Error(`Seed range download failed: ${response.status} ${body}`);
+    }
+    const expectedContentRange = `bytes ${range.start}-${range.end}/${fileSize}`;
+    if (response.headers.get('content-range') !== expectedContentRange) {
+        throw new Error(`Invalid Content-Range for seed: ${response.headers.get('content-range') ?? '<missing>'}`);
+    }
+    const expectedLength = range.end - range.start + 1;
+    let received = 0;
+    const source = Readable.fromWeb(response.body);
+    for await (const value of source) {
+        const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        if (received + chunk.byteLength > expectedLength) {
+            throw new Error('Seed range response exceeded the requested length');
+        }
+        await writeExactly(output, chunk, range.start + received);
+        received += chunk.byteLength;
+        reportBytes(chunk.byteLength);
+    }
+    if (received !== expectedLength) {
+        throw new Error(`Seed range response was truncated: got ${received}, expected ${expectedLength}`);
+    }
+}
+async function seed_reconstruct_reconstructSeedFromLocalFiles(options) {
+    const expectedSha256 = options.expectedSha256.toLowerCase();
+    const signature = await fetchSeedSignature(options.signatureUrl, options.token, expectedSha256);
+    const uniqueSources = [...new Set(options.sourcePaths.map((sourcePath) => path.resolve(sourcePath)))];
+    const matches = await findSeedBlockMatches(uniqueSources, signature);
+    const ranges = missingSeedRanges(signature, matches);
+    const totalDownloadBytes = ranges.reduce((total, range) => total + range.end - range.start + 1, 0);
+    let downloadedBytes = 0;
+    options.onProgress?.(0, totalDownloadBytes);
+    await fs.promises.mkdir(path.dirname(options.outputPath), { recursive: true });
+    const temporaryPath = `${options.outputPath}.reconstruct-${process.pid}-${crypto
+        .randomBytes(6)
+        .toString('hex')}`;
+    const output = await fs.promises.open(temporaryPath, 'wx');
+    let outputClosed = false;
+    let installed = false;
+    try {
+        await output.truncate(signature.fileSize);
+        await copyMatchedBlocks(output, signature, matches);
+        for (const range of ranges) {
+            await downloadRange(options.seedUrl, options.token, range, signature.fileSize, output, (bytes) => {
+                downloadedBytes += bytes;
+                options.onProgress?.(downloadedBytes, totalDownloadBytes);
             });
-            socket.on('close', () => {
-                logger.debug(`TCP connection ${connId} closed by client`);
-                sendCloseSignal(connId);
-                connections.delete(connId);
-            });
-            socket.on('error', (err) => {
-                logger.error(`TCP connection ${connId} error:`, err);
-                sendCloseSignal(connId);
-                connections.delete(connId);
-            });
-        });
-        // Start listening
-        server.listen(port, hostname);
+        }
+        await output.close();
+        outputClosed = true;
+        const actualSha256 = await seed_reconstruct_sha256FileHex(temporaryPath);
+        if (actualSha256 !== expectedSha256) {
+            throw new Error(`Reconstructed seed SHA-256 mismatch: got ${actualSha256}, expected ${expectedSha256}`);
+        }
+        await fs.promises.rm(options.outputPath, { force: true });
+        await fs.promises.rename(temporaryPath, options.outputPath);
+        installed = true;
+    }
+    finally {
+        if (!outputClosed) {
+            await output.close().catch(() => undefined);
+        }
+        if (!installed) {
+            await fs.promises.rm(temporaryPath, { force: true });
+        }
+    }
+    return { downloadedBytes, totalDownloadBytes, matchedBlocks: matches.size };
+}
+//# sourceMappingURL=seed-reconstruct.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/internal/android-basis-cache.mjs
+
+
+
+
+
+
+function buildSyncStateUrl(apiUrl) {
+    return `${apiUrl}/sync/state`;
+}
+function buildSyncSeedUrl(apiUrl, sha256) {
+    return `${apiUrl}/sync/seeds/${encodeURIComponent(sha256)}`;
+}
+async function android_basis_cache_sha256FileHex(filePath) {
+    return await new Promise((resolve, reject) => {
+        const hash = crypto.createHash('sha256');
+        const stream = fs.createReadStream(filePath);
+        stream.on('data', (chunk) => hash.update(chunk));
+        stream.on('error', reject);
+        stream.on('end', () => resolve(hash.digest('hex')));
     });
 }
-const tunnel_isNonRetryableError = (errMessage) => {
-    const match = errMessage.match(/Unexpected server response: (\d+)/);
-    if (match && match[1]) {
-        const statusCode = parseInt(match[1], 10);
-        return statusCode >= 400 && statusCode < 500;
+async function fetchAndroidSyncState(apiUrl, token) {
+    const response = await nodeProxyTransport.fetch(buildSyncStateUrl(apiUrl), {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+        const text = await response.text();
+        throw new Error(`Failed to fetch Android sync state: ${response.status} ${text}`);
     }
-    return false;
-};
-/**
- * Encode a 32-bit connection ID as a 4-byte big-endian header
- */
-function encodeConnectionHeader(connId) {
-    const header = Buffer.alloc(4);
-    header.writeUInt32BE(connId, 0);
-    return header;
+    return (await response.json());
 }
 /**
- * Decode a 4-byte big-endian header into a 32-bit connection ID
+ * Make the local basis cache usable for a delta sync against this specific
+ * instance. The daemon only applies a delta when it holds the exact basis
+ * sha256 the client encoded against (its synced file or a retained seed), so
+ * an existing local basis is verified against the instance's `/sync/state`
+ * and replaced (or dropped) when the instance doesn't know it — otherwise a
+ * warm cache pointed at a fresh instance sends a doomed delta, gets needFull
+ * back, and silently re-uploads the entire APK.
  */
-function decodeConnectionHeader(header) {
-    if (header.length < 4) {
-        throw new Error('Header must be at least 4 bytes');
+async function android_basis_cache_bootstrapAndroidBasisCache(apkPath, basisCacheDir, apiUrl, token, log, onBasisDownloadProgress) {
+    const remotePath = path.basename(apkPath);
+    const basisPath = path.join(basisCacheDir, remotePath);
+    const state = await fetchAndroidSyncState(apiUrl, token).catch((err) => {
+        log('debug', `android sync state unavailable: ${err instanceof Error ? err.message : String(err)}`);
+        return undefined;
+    });
+    if (!state) {
+        // Without state we cannot verify anything; keep whatever local basis exists.
+        return;
     }
-    return header.readUInt32BE(0);
+    // Every sha the daemon can resolve as a delta basis: the currently synced
+    // file at this path plus retained seeds (the daemon's findBasis checks both).
+    const serverShas = new Set();
+    for (const root of state.roots ?? []) {
+        for (const file of root.files ?? []) {
+            if (file.path === remotePath && typeof file.sha256 === 'string') {
+                serverShas.add(file.sha256.toLowerCase());
+            }
+        }
+    }
+    const seeds = [...(state.seeds ?? [])]
+        .filter((seed) => typeof seed.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(seed.sha256))
+        .sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0));
+    for (const seed of seeds) {
+        serverShas.add(seed.sha256.toLowerCase());
+    }
+    let staleBasisPath;
+    if (fs.existsSync(basisPath)) {
+        const basisSha = (await android_basis_cache_sha256FileHex(basisPath)).toLowerCase();
+        if (serverShas.has(basisSha)) {
+            return;
+        }
+        // Keep the stale basis temporarily: even though the instance cannot use it
+        // directly, many of its blocks may be reusable while reconstructing a seed.
+        log('debug', `local basis ${basisSha} unknown to instance; re-seeding basis cache`);
+        staleBasisPath = basisPath;
+    }
+    const localSha = (await android_basis_cache_sha256FileHex(apkPath)).toLowerCase();
+    if (serverShas.has(localSha)) {
+        // The instance already has these exact bytes; the local APK doubles as the
+        // basis without any transfer.
+        await fs.promises.mkdir(path.dirname(basisPath), { recursive: true });
+        await fs.promises.copyFile(apkPath, basisPath);
+        log('debug', `seeded Android basis cache from local APK already known to instance: ${localSha}`);
+        return;
+    }
+    const seed = seeds[0];
+    if (!seed) {
+        if (staleBasisPath) {
+            await fs.promises.rm(staleBasisPath, { force: true });
+        }
+        return;
+    }
+    const seedUrl = buildSyncSeedUrl(apiUrl, seed.sha256);
+    try {
+        const result = await reconstructSeedFromLocalFiles({
+            signatureUrl: `${seedUrl}.sig`,
+            seedUrl,
+            token,
+            sourcePaths: staleBasisPath ? [apkPath, staleBasisPath] : [apkPath],
+            outputPath: basisPath,
+            expectedSha256: seed.sha256,
+            ...(onBasisDownloadProgress ? { onProgress: onBasisDownloadProgress } : {}),
+        });
+        log('debug', `reconstructed Android basis seed ${seed.sha256}: matched=${result.matchedBlocks} downloaded=${result.downloadedBytes}`);
+    }
+    catch (err) {
+        log('debug', `basis seed reconstruction unavailable; downloading full seed: ${err instanceof Error ? err.message : String(err)}`);
+        // A failed reconstruction never replaces basisPath, so it is safe to
+        // truncate the stale basis in place for the full-download fallback.
+        onBasisDownloadProgress?.(0, seed.size ?? 0);
+        await downloadFileToLocalPath(seedUrl, token, basisPath, onBasisDownloadProgress);
+        log('debug', `seeded Android basis cache from full instance seed: ${seed.sha256}`);
+    }
 }
-//# sourceMappingURL=tunnel.mjs.map
+//# sourceMappingURL=android-basis-cache.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/instance-client.mjs
+
+
+
+
+
+
 
 
 
@@ -84688,6 +90142,28 @@ function deriveEndpointWebSocketUrl(apiUrl) {
 }
 function buildDownloadUrl(apiUrl) {
     return `${apiUrl}/files?path=${encodeURIComponent(ANDROID_RECORDING_PATH)}`;
+}
+function assertBandwidthKbps(field, value) {
+    if (!Number.isInteger(value) || value < 0) {
+        throw new Error(`${field} must be a non-negative integer Kbps value`);
+    }
+}
+async function assertApkFile(filePath) {
+    const st = await fs.promises.stat(filePath).catch(() => null);
+    if (!st?.isFile()) {
+        throw new Error(`APK file not found: ${filePath}`);
+    }
+    const fd = await fs.promises.open(filePath, 'r');
+    try {
+        const buf = Buffer.alloc(4);
+        const { bytesRead } = await fd.read(buf, 0, 4, 0);
+        if (bytesRead < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+            throw new Error(`File is not an APK/ZIP archive: ${filePath}`);
+        }
+    }
+    finally {
+        await fd.close();
+    }
 }
 var RecordingQuality;
 (function (RecordingQuality) {
@@ -84719,6 +90195,9 @@ async function createInstanceClient(options) {
     let lastError;
     const pendingRequests = new Map();
     const pendingAssetRequestsByUrl = new Map();
+    // App exit callbacks are keyed by execId. They intentionally survive transient
+    // WebSocket reconnects and are one-shot once a matching appExit is processed.
+    const appExitCallbacks = new Map();
     const stateChangeCallbacks = new Set();
     const logger = {
         debug: (...args) => {
@@ -84843,6 +90322,12 @@ async function createInstanceClient(options) {
                 case 'scrollScreenResult':
                 case 'scrollElementResult':
                 case 'openUrlResult':
+                case 'launchAppResult':
+                case 'terminateAppResult':
+                case 'watchAppResult':
+                case 'unwatchAppResult':
+                case 'playOnMicrophoneResult':
+                case 'setWifiBandwidthResult':
                 case 'startRecordingResult':
                 case 'stopRecordingResult':
                     return 'id' in message && typeof message.id === 'string';
@@ -84925,6 +90410,33 @@ async function createInstanceClient(options) {
                         logger.debug(`Received screenshot data URI for request ${screenshotMessage.id}.`);
                         resolvePendingRequest(screenshotMessage.id, {
                             dataUri: screenshotMessage.dataUri,
+                        });
+                        break;
+                    }
+                    case 'appExit': {
+                        const exitMessage = message;
+                        const { execId, packageName, reason } = exitMessage;
+                        if (typeof execId !== 'string' || typeof packageName !== 'string' || typeof reason !== 'string') {
+                            logger.warn('Received malformed appExit message:', message);
+                            break;
+                        }
+                        const callback = appExitCallbacks.get(execId);
+                        if (!callback) {
+                            logger.debug(`Received appExit for unknown or already handled execId: ${execId}`);
+                            break;
+                        }
+                        appExitCallbacks.delete(execId);
+                        const logs = Array.isArray(exitMessage.logs) ? exitMessage.logs.map(String) : [];
+                        const info = {
+                            packageName,
+                            reason,
+                            ...(exitMessage.crash ? { crash: exitMessage.crash } : {}),
+                            ...(exitMessage.anr ? { anr: exitMessage.anr } : {}),
+                        };
+                        void Promise.resolve()
+                            .then(() => callback(logs, info))
+                            .catch((error) => {
+                            logger.error(`Error in onExit callback for execId ${execId}:`, error);
                         });
                         break;
                     }
@@ -85049,12 +90561,18 @@ async function createInstanceClient(options) {
                         scrollScreen,
                         scrollElement,
                         openUrl,
+                        launchApp,
+                        terminateApp,
+                        watchApp,
+                        playOnMicrophone,
+                        setWifiBandwidth,
                         startRecording,
                         stopRecording,
                         keepAlive,
                         disconnect,
                         startAdbTunnel,
                         sendAsset,
+                        syncApp,
                         getConnectionState,
                         onConnectionStateChange,
                     });
@@ -85127,6 +90645,75 @@ async function createInstanceClient(options) {
                 url: typeof result.url === 'string' ? result.url : url,
             };
         };
+        /**
+         * Registers a one-shot exit callback under a fresh execId, runs the request that
+         * carries it (launchApp or watchApp), and unregisters the callback if the request
+         * fails so it can never fire for a watch the server never accepted.
+         */
+        const withExitCallback = async (idPrefix, onExit, send) => {
+            const execId = nextRequestId(idPrefix);
+            appExitCallbacks.set(execId, onExit);
+            try {
+                return { execId, result: await send(execId) };
+            }
+            catch (error) {
+                appExitCallbacks.delete(execId);
+                throw error;
+            }
+        };
+        const launchApp = async (packageName, launchOptions = {}) => {
+            const sendLaunch = (execId) => {
+                const request = { packageName };
+                if (launchOptions.mode)
+                    request.mode = launchOptions.mode;
+                if (execId)
+                    request.execId = execId;
+                return sendRequest('launchApp', request, 60000);
+            };
+            const result = launchOptions.onExit ?
+                (await withExitCallback('exec', launchOptions.onExit, sendLaunch)).result
+                : await sendLaunch();
+            return {
+                packageName: typeof result.packageName === 'string' ? result.packageName : packageName,
+            };
+        };
+        const terminateApp = async (packageName) => {
+            await sendRequest('terminateApp', { packageName });
+        };
+        const watchApp = async (packageName, onExit) => {
+            const { execId } = await withExitCallback('watch', onExit, (execId) => sendRequest('watchApp', { packageName, execId }));
+            return {
+                execId,
+                stop: async () => {
+                    appExitCallbacks.delete(execId);
+                    await sendRequest('unwatchApp', { execId });
+                },
+            };
+        };
+        const playOnMicrophone = async (inputPath, microphoneOptions) => {
+            if (!inputPath) {
+                throw new Error('path must be a non-empty string');
+            }
+            return sendRequest('playOnMicrophone', {
+                path: inputPath,
+                ...(microphoneOptions?.once === undefined ? {} : { once: microphoneOptions.once }),
+            });
+        };
+        const setWifiBandwidth = async (bandwidthOptions) => {
+            const request = {};
+            if (bandwidthOptions.downKbps !== undefined) {
+                assertBandwidthKbps('downKbps', bandwidthOptions.downKbps);
+                request.downKbps = bandwidthOptions.downKbps;
+            }
+            if (bandwidthOptions.upKbps !== undefined) {
+                assertBandwidthKbps('upKbps', bandwidthOptions.upKbps);
+                request.upKbps = bandwidthOptions.upKbps;
+            }
+            if (request.downKbps === undefined && request.upKbps === undefined) {
+                throw new Error('setWifiBandwidth requires downKbps, upKbps, or both');
+            }
+            await sendRequest('setWifiBandwidth', request);
+        };
         const startRecording = async (recordingOptions) => {
             const request = {};
             if (recordingOptions?.quality !== undefined) {
@@ -85192,7 +90779,7 @@ async function createInstanceClient(options) {
             });
             try {
                 await new Promise((resolve, reject) => {
-                    exec(`${options.adbPath ?? 'adb'} connect ${tunnel.address.address}:${tunnel.address.port}`, (err) => {
+                    execFile(options.adbPath ?? 'adb', ['connect', `${tunnel.address.address}:${tunnel.address.port}`], (err) => {
                         if (err)
                             return reject(err);
                         resolve();
@@ -85261,11 +90848,940 @@ async function createInstanceClient(options) {
                 });
             });
         };
+        const syncApp = async (apkPath, syncOpts) => {
+            const resolvedPath = path.resolve(apkPath);
+            await assertApkFile(resolvedPath);
+            const fileName = path.basename(resolvedPath);
+            const hash = crypto.createHash('sha1').update(resolvedPath).digest('hex').slice(0, 8);
+            const cacheKey = `limsync-cache-android-${fileName}-${hash}`;
+            const basisCacheDir = syncOpts?.basisCacheDir ?? path.join(os.tmpdir(), cacheKey);
+            const syncLog = (level, msg) => {
+                switch (level) {
+                    case 'debug':
+                        logger.debug(msg);
+                        break;
+                    case 'info':
+                        logger.info(msg);
+                        break;
+                    case 'warn':
+                        logger.warn(msg);
+                        break;
+                    case 'error':
+                        logger.error(msg);
+                        break;
+                    default:
+                        logger.info(msg);
+                }
+            };
+            await fs.promises.mkdir(basisCacheDir, { recursive: true });
+            await bootstrapAndroidBasisCache(resolvedPath, basisCacheDir, options.apiUrl, options.token, syncLog, syncOpts?.onBasisDownloadProgress);
+            return await syncFolder(resolvedPath, {
+                apiUrl: options.apiUrl,
+                token: options.token,
+                udid: cacheKey,
+                basisCacheDir,
+                install: syncOpts?.install ?? true,
+                launchMode: syncOpts?.launchMode ?? 'ForegroundIfRunning',
+                watch: syncOpts?.watch ?? false,
+                ignoreFn: () => false,
+                log: syncLog,
+                compression: 'identity',
+                ...(syncOpts?.onSyncComplete ? { onSyncComplete: syncOpts.onSyncComplete } : {}),
+            });
+        };
         // Start the initial connection
         setupWebSocket();
     });
 }
 //# sourceMappingURL=instance-client.mjs.map
+// EXTERNAL MODULE: ./node_modules/yauzl/index.js
+var node_modules_yauzl = __nccwpck_require__(663);
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/app-archive.mjs
+
+
+
+
+
+
+const app_archive_noopLogger = () => { };
+function app_archive_sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function stableArchiveRoot(archivePath) {
+    const resolved = path.resolve(archivePath);
+    const hash = crypto.createHash('sha1').update(resolved).digest('hex').slice(0, 12);
+    const base = path
+        .basename(resolved, path.extname(resolved))
+        .replace(/[^A-Za-z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+    const safeBase = base === '' ? 'app' : base;
+    return path.join(os.tmpdir(), `limrun-sync-app-${safeBase}-${hash}`);
+}
+function stableAppPath(archivePath) {
+    return path.join(stableArchiveRoot(archivePath), 'Extracted.app');
+}
+function toZipPath(name) {
+    return name.replace(/\\/g, '/');
+}
+function isUnsafeZipPath(name) {
+    if (name.includes('\0'))
+        return true;
+    if (path.posix.isAbsolute(name))
+        return true;
+    return name.split('/').some((part) => part === '..');
+}
+function entryMode(entry) {
+    return (entry.externalFileAttributes >>> 16) & 0xffff;
+}
+function isSymlinkEntry(entry) {
+    return (entryMode(entry) & 0o170000) === 0o120000;
+}
+function isDirectoryEntry(entry) {
+    return entry.fileName.endsWith('/');
+}
+function entryPerm(entry, fallback) {
+    return entryMode(entry) & 0o7777 || fallback;
+}
+async function openZip(archivePath) {
+    try {
+        return await yauzl.openPromise(archivePath, {
+            autoClose: false,
+            lazyEntries: true,
+            strictFileNames: true,
+            validateEntrySizes: true,
+        });
+    }
+    catch (err) {
+        const message = err instanceof Error ? `: ${err.message}` : '';
+        throw new Error(`The path is not a valid app bundle directory or ZIP/IPA archive: ${archivePath}${message}`);
+    }
+}
+async function readEntries(zip) {
+    const entries = [];
+    for await (const entry of zip.eachEntry()) {
+        entries.push(entry);
+    }
+    return entries;
+}
+async function ensureDirectoryNotSymlink(dir) {
+    const stat = await fs.promises.lstat(dir).catch((err) => {
+        if (err.code === 'ENOENT')
+            return null;
+        throw err;
+    });
+    if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) {
+        await fs.promises.rm(dir, { recursive: true, force: true });
+    }
+    await fs.promises.mkdir(dir, { recursive: true });
+}
+function discoverPayloadApp(entries, archivePath) {
+    const appNames = new Set();
+    const appsWithInfoPlist = new Set();
+    for (const entry of entries) {
+        const name = toZipPath(entry.fileName);
+        if (isUnsafeZipPath(name)) {
+            throw new Error(`ZIP entry has an unsafe path: ${entry.fileName}`);
+        }
+        if (isDirectoryEntry(entry)) {
+            continue;
+        }
+        const rest = name.startsWith('Payload/') ? name.slice('Payload/'.length) : '';
+        if (rest === '') {
+            continue;
+        }
+        const [appName, ...parts] = rest.split('/');
+        if (!appName?.endsWith('.app')) {
+            continue;
+        }
+        appNames.add(appName);
+        if (parts.join('/') === 'Info.plist') {
+            appsWithInfoPlist.add(appName);
+        }
+    }
+    if (appNames.size === 0) {
+        throw new Error(`ZIP/IPA archive contains no Payload/*.app bundle: ${archivePath}`);
+    }
+    if (appNames.size > 1) {
+        throw new Error(`ZIP/IPA archive contains more than one Payload/*.app bundle (${[...appNames].join(', ')}); expected exactly one`);
+    }
+    const appName = [...appNames][0];
+    if (!appsWithInfoPlist.has(appName)) {
+        throw new Error(`ZIP/IPA archive app bundle is missing Info.plist: Payload/${appName}/Info.plist`);
+    }
+    return appName;
+}
+async function extractEntry(zip, entry, target, appRoot) {
+    if (isDirectoryEntry(entry)) {
+        await fs.promises.mkdir(target, { recursive: true, mode: entryPerm(entry, 0o755) });
+        return;
+    }
+    await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    if (isSymlinkEntry(entry)) {
+        const stream = await zip.openReadStreamPromise(entry);
+        const chunks = [];
+        for await (const chunk of stream) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const linkTarget = Buffer.concat(chunks).toString('utf8');
+        const resolved = path.resolve(path.dirname(target), linkTarget);
+        const appRootResolved = path.resolve(appRoot);
+        if (resolved !== appRootResolved && !resolved.startsWith(appRootResolved + path.sep)) {
+            throw new Error(`ZIP/IPA symlink escapes app bundle: ${entry.fileName} -> ${linkTarget}`);
+        }
+        await fs.promises.rm(target, { force: true });
+        await fs.promises.symlink(linkTarget, target);
+        return;
+    }
+    const stream = await zip.openReadStreamPromise(entry);
+    await pipeline(stream, fs.createWriteStream(target, { mode: entryPerm(entry, 0o644) }));
+    await fs.promises.chmod(target, entryPerm(entry, 0o644));
+}
+async function extractAppArchiveToStablePath(archivePath) {
+    const resolvedArchivePath = path.resolve(archivePath);
+    const appPath = stableAppPath(resolvedArchivePath);
+    const stableRoot = path.dirname(appPath);
+    await ensureDirectoryNotSymlink(stableRoot);
+    const zip = await openZip(resolvedArchivePath);
+    try {
+        const entries = await readEntries(zip);
+        const appName = discoverPayloadApp(entries, resolvedArchivePath);
+        const payloadPrefix = `Payload/${appName}/`;
+        await fs.promises.rm(appPath, { recursive: true, force: true });
+        await ensureDirectoryNotSymlink(appPath);
+        for (const entry of entries) {
+            const name = toZipPath(entry.fileName);
+            if (name !== `Payload/${appName}` && !name.startsWith(payloadPrefix)) {
+                continue;
+            }
+            const rel = name === `Payload/${appName}` ? '' : name.slice(payloadPrefix.length);
+            if (rel === '') {
+                await fs.promises.mkdir(appPath, { recursive: true });
+                continue;
+            }
+            if (isUnsafeZipPath(rel)) {
+                throw new Error(`ZIP entry has an unsafe app-relative path: ${entry.fileName}`);
+            }
+            const target = path.join(appPath, rel.split('/').join(path.sep));
+            const stagingAppResolved = path.resolve(appPath);
+            const targetResolved = path.resolve(target);
+            if (targetResolved !== stagingAppResolved &&
+                !targetResolved.startsWith(stagingAppResolved + path.sep)) {
+                throw new Error(`ZIP entry escapes app bundle: ${entry.fileName}`);
+            }
+            await extractEntry(zip, entry, target, appPath);
+        }
+        return {
+            appPath,
+            cacheIdentityPath: resolvedArchivePath,
+            isArchive: true,
+            archivePath: resolvedArchivePath,
+        };
+    }
+    finally {
+        zip.close();
+    }
+}
+async function app_archive_prepareAppBundlePath(inputPath) {
+    const resolvedPath = path.resolve(inputPath);
+    const stat = await fs.promises.stat(resolvedPath);
+    if (stat.isDirectory()) {
+        return {
+            appPath: resolvedPath,
+            cacheIdentityPath: resolvedPath,
+            isArchive: false,
+        };
+    }
+    if (!stat.isFile()) {
+        throw new Error(`The path is neither an app bundle directory nor a ZIP/IPA archive: ${inputPath}`);
+    }
+    return await extractAppArchiveToStablePath(resolvedPath);
+}
+async function waitForStableArchiveFile(archivePath, shouldStop) {
+    const deadline = Date.now() + 10000;
+    let previous;
+    while (!shouldStop() && Date.now() < deadline) {
+        const stat = await fs.promises.stat(archivePath).catch((err) => {
+            if (err.code === 'ENOENT')
+                return null;
+            throw err;
+        });
+        if (stat?.isFile()) {
+            const current = { size: stat.size, mtimeMs: stat.mtimeMs };
+            if (previous && previous.size === current.size && previous.mtimeMs === current.mtimeMs) {
+                return true;
+            }
+            previous = current;
+        }
+        else {
+            previous = undefined;
+        }
+        await app_archive_sleep(100);
+    }
+    return false;
+}
+function app_archive_watchAppArchive(opts) {
+    const archivePath = path.resolve(opts.archivePath);
+    const log = opts.log ?? app_archive_noopLogger;
+    const parentDir = path.dirname(archivePath);
+    const archiveBase = path.basename(archivePath);
+    let timer;
+    let inFlight = false;
+    let queued = false;
+    let closed = false;
+    let activeRun;
+    const run = async () => {
+        inFlight = true;
+        try {
+            const ready = await waitForStableArchiveFile(archivePath, () => closed);
+            if (!ready) {
+                if (!closed) {
+                    log('warn', `ZIP/IPA archive did not become readable after change: ${archivePath}`);
+                }
+                return;
+            }
+            await extractAppArchiveToStablePath(archivePath);
+            log('debug', `re-extracted ZIP/IPA archive: ${archivePath}`);
+            await opts.onExtracted?.();
+        }
+        catch (err) {
+            log('error', `failed to re-extract ZIP/IPA archive ${archivePath}: ${err instanceof Error ? err.message : err}`);
+        }
+        finally {
+            inFlight = false;
+            if (queued && !closed) {
+                queued = false;
+                startRun();
+            }
+        }
+    };
+    const startRun = () => {
+        if (closed)
+            return;
+        if (inFlight) {
+            queued = true;
+            return;
+        }
+        const promise = run();
+        activeRun = promise;
+        void promise.finally(() => {
+            if (activeRun === promise) {
+                activeRun = undefined;
+            }
+        });
+    };
+    const schedule = () => {
+        if (closed)
+            return;
+        if (timer)
+            clearTimeout(timer);
+        timer = setTimeout(() => {
+            timer = undefined;
+            startRun();
+        }, 500);
+    };
+    const watcher = fs.watch(parentDir, (_eventType, filename) => {
+        if (filename?.toString() === archiveBase) {
+            schedule();
+        }
+    });
+    log('debug', `watchAppArchive: ${archivePath}`);
+    return {
+        close: async () => {
+            closed = true;
+            queued = false;
+            if (timer) {
+                clearTimeout(timer);
+                timer = undefined;
+            }
+            watcher.close();
+            await activeRun;
+        },
+    };
+}
+//# sourceMappingURL=app-archive.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/http-proxy.mjs
+
+
+
+/**
+ * Legacy origin-form reverse proxy: forwards every request on the local port
+ * to `remoteBaseUrl`. New callers should prefer `startForwardHttpProxy`.
+ */
+async function startHttpProxy({ localPort = 0, remoteBaseUrl, headers = {}, }) {
+    const base = trimTrailingSlashes(remoteBaseUrl);
+    const server = http.createServer((req, res) => {
+        const pathAndQuery = req.url || '/';
+        const upstreamUrl = new URL(`${base}${pathAndQuery.startsWith('/') ? pathAndQuery : `/${pathAndQuery}`}`);
+        const transport = upstreamUrl.protocol === 'https:' ? https : http;
+        const upstream = transport.request(upstreamUrl, {
+            method: req.method,
+            headers: {
+                ...req.headers,
+                host: upstreamUrl.host,
+                ...headers,
+            },
+        }, (upstreamResponse) => {
+            res.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers);
+            upstreamResponse.pipe(res);
+        });
+        upstream.on('error', (error) => {
+            if (!res.headersSent) {
+                res.writeHead(502, { 'content-type': 'text/plain' });
+            }
+            res.end(error.message);
+        });
+        req.pipe(upstream);
+    });
+    await listen(server, localPort);
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+        throw new Error('Failed to start HTTP proxy.');
+    }
+    return {
+        port: address.port,
+        close: () => closeServer(server),
+    };
+}
+// Hop-by-hop headers must not be forwarded by an HTTP proxy (RFC 9110 §7.6.1).
+const HOP_BY_HOP_HEADERS = new Set([
+    'connection',
+    'proxy-connection',
+    'keep-alive',
+    'proxy-authorization',
+    'proxy-authenticate',
+    'te',
+    'trailer',
+    'upgrade',
+]);
+function withoutHopByHop(headers) {
+    return Object.fromEntries(Object.entries(headers).filter(([name]) => !HOP_BY_HOP_HEADERS.has(name)));
+}
+/**
+ * Single-destination HTTP forward proxy (absolute-form request targets, as sent
+ * by clients configured with e.g. JVM -Dhttp.proxyHost). Loopback requests on
+ * `matchPort` are forwarded to `remoteBaseUrl`; every other target is refused,
+ * so the proxy can only ever reach the destination it was configured with.
+ */
+async function startForwardHttpProxy({ matchPort, remoteBaseUrl, headers = {}, }) {
+    const base = trimTrailingSlashes(remoteBaseUrl);
+    // The driver polls the runner continuously, so upstream connections must be
+    // reused instead of paying a TCP/TLS handshake per driver call.
+    const agents = {
+        'http:': new http.Agent({ keepAlive: true }),
+        'https:': new https.Agent({ keepAlive: true }),
+    };
+    const server = http.createServer((req, res) => {
+        let target;
+        try {
+            target = new URL(req.url ?? '');
+        }
+        catch {
+            // Falls through to the guard below.
+        }
+        if (!target || (target.protocol !== 'http:' && target.protocol !== 'https:')) {
+            res.writeHead(400, { 'content-type': 'text/plain' });
+            res.end('Limrun forward proxy only accepts absolute-form request targets.');
+            return;
+        }
+        // matchPort is always explicit (an ephemeral port or 7001), so a target
+        // without a port can never match. Anything else is refused rather than
+        // forwarded: the requested host never selects the destination, so this
+        // proxy cannot be pointed at another host.
+        if (!isLoopbackHost(target.hostname) || Number(target.port) !== matchPort) {
+            res.writeHead(403, { 'content-type': 'text/plain' });
+            res.end(`Limrun forward proxy only forwards 127.0.0.1:${matchPort}.`);
+            return;
+        }
+        const upstreamUrl = new URL(`${base}${target.pathname}${target.search}`);
+        const transport = upstreamUrl.protocol === 'https:' ? https : http;
+        const upstream = transport.request(upstreamUrl, {
+            agent: agents[upstreamUrl.protocol],
+            method: req.method,
+            headers: {
+                ...withoutHopByHop(req.headers),
+                host: upstreamUrl.host,
+                ...headers,
+            },
+        }, (upstreamResponse) => {
+            res.writeHead(upstreamResponse.statusCode ?? 502, withoutHopByHop(upstreamResponse.headers));
+            // pipeline tears down whichever side is still alive when the other one
+            // dies, instead of leaking it or raising an unhandled 'error'.
+            pipeline(upstreamResponse, res, () => { });
+        });
+        upstream.on('error', (error) => {
+            if (res.headersSent) {
+                // Mid-stream failure: abort instead of appending error text to a
+                // partial body.
+                res.destroy(error);
+                return;
+            }
+            res.writeHead(502, { 'content-type': 'text/plain' });
+            res.end(error.message);
+        });
+        // A client that aborts mid-call must not leak the upstream socket.
+        res.on('close', () => {
+            if (!res.writableFinished) {
+                upstream.destroy();
+            }
+        });
+        pipeline(req, upstream, () => { });
+    });
+    // HTTPS clients open CONNECT tunnels; we deliberately keep TLS traffic off this
+    // proxy (only http.proxyHost is set on the JVM side), so refuse loudly instead
+    // of tunneling blind.
+    server.on('connect', (_req, socket) => {
+        socket.end('HTTP/1.1 501 Not Implemented\r\n\r\nLimrun forward proxy does not tunnel CONNECT.\r\n');
+    });
+    await listen(server, 0);
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+        throw new Error('Failed to start HTTP forward proxy.');
+    }
+    return {
+        port: address.port,
+        close: async () => {
+            await closeServer(server);
+            agents['http:'].destroy();
+            agents['https:'].destroy();
+        },
+    };
+}
+function isLoopbackHost(hostname) {
+    // URL.hostname keeps brackets around IPv6 hosts.
+    return (hostname === 'localhost' || hostname === '[::1]' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname));
+}
+function trimTrailingSlashes(value) {
+    return value.replace(/\/+$/, '');
+}
+function listen(server, port) {
+    return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, '127.0.0.1', () => {
+            server.off('error', reject);
+            resolve();
+        });
+    });
+}
+function closeServer(server) {
+    return new Promise((resolve, reject) => {
+        server.close((error) => {
+            if (error) {
+                reject(error);
+            }
+            else {
+                resolve();
+            }
+        });
+    });
+}
+//# sourceMappingURL=http-proxy.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/ios-shim.mjs
+
+
+
+
+const FORWARDED_SIMCTL_COMMANDS = new Set([
+    'openurl',
+    'launch',
+    'terminate',
+    'uninstall',
+    'privacy',
+    'location',
+    'status_bar',
+]);
+async function startXcrunShim(client) {
+    const server = await startXcrunShimServer({ client, udid: client.deviceInfo.udid });
+    try {
+        const dir = await createXcrunShim({ shimUrl: server.url, udid: client.deviceInfo.udid });
+        return {
+            dir,
+            close: async () => {
+                await server.close();
+                fs.rmSync(dir, { recursive: true, force: true });
+            },
+        };
+    }
+    catch (error) {
+        await server.close().catch(() => { });
+        throw error;
+    }
+}
+async function startXcrunShimServer({ client, udid, }) {
+    const server = http.createServer(async (req, res) => {
+        if (req.method !== 'POST' || req.url !== '/xcrun') {
+            sendJson(res, 404, { code: 127, stdout: '', stderr: 'not found' });
+            return;
+        }
+        try {
+            const body = (await readJson(req));
+            const args = body.args ?? [];
+            const result = await handleShimmedXcrun(client, udid, args);
+            sendJson(res, 200, result);
+        }
+        catch {
+            sendJson(res, 200, {
+                code: 1,
+                stdout: '',
+                stderr: 'limrun xcrun shim failed to execute the requested command.',
+            });
+        }
+    });
+    await ios_shim_listen(server, 0);
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+        throw new Error('Failed to start Limrun xcrun shim server.');
+    }
+    return {
+        url: `http://127.0.0.1:${address.port}/xcrun`,
+        close: () => ios_shim_closeServer(server),
+    };
+}
+async function createXcrunShim(options) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'limrun-xcrun-shim-'));
+    const shimPath = path.join(dir, 'xcrun');
+    fs.writeFileSync(shimPath, xcrunShimSource(options), 'utf8');
+    fs.chmodSync(shimPath, 0o755);
+    return dir;
+}
+async function handleShimmedXcrun(client, udid, args) {
+    if (args[0] === 'devicectl') {
+        return devicectlListDevices(args);
+    }
+    if (args[0] !== 'simctl') {
+        return { code: 127, stdout: '', stderr: `unsupported xcrun command: ${args.join(' ')}` };
+    }
+    const simctlArgs = args.slice(1);
+    const command = simctlArgs[0];
+    const target = simctlTarget(command, simctlArgs);
+    if (command === 'list') {
+        // Maestro's device picker expects the full CoreSimulator JSON shape. Limrun
+        // only has one remote simulator in this context, so we synthesize that entry.
+        return simctlList(client.deviceInfo.udid, simctlArgs);
+    }
+    if (!isLimrunTarget(target, udid)) {
+        return { code: 64, stdout: '', stderr: `unsupported non-Limrun simctl target '${target ?? ''}'.` };
+    }
+    if (command === 'listapps') {
+        const apps = await client.listApps();
+        return {
+            code: 0,
+            stdout: `${JSON.stringify(toSimctlListApps(apps))}\n`,
+            stderr: '',
+        };
+    }
+    if (command === 'install') {
+        const appPath = simctlArgs[2];
+        if (!appPath) {
+            return { code: 64, stdout: '', stderr: 'simctl install requires a local .app path.' };
+        }
+        await client.syncApp(appPath, { install: true, watch: false });
+        return { code: 0, stdout: '', stderr: '' };
+    }
+    const unsupported = unsupportedPathBearingCommand(command);
+    if (unsupported) {
+        return unsupported;
+    }
+    if (!command || !FORWARDED_SIMCTL_COMMANDS.has(command)) {
+        return { code: 64, stdout: '', stderr: `limrun xcrun shim does not support simctl ${command ?? ''}.` };
+    }
+    return await client.simctl(simctlArgs).wait();
+}
+// There are never physical devices behind the shim, so `devicectl list
+// devices` gets an empty device list in the shape Maestro's picker parses.
+// Flags can precede the subcommand (devicectl --json-output <path> list
+// devices), so match on positionals.
+function devicectlListDevices(args) {
+    const positionals = [];
+    for (let i = 1; i < args.length; i++) {
+        if (args[i] === '--json-output') {
+            i++;
+            continue;
+        }
+        if (args[i].startsWith('-'))
+            continue;
+        positionals.push(args[i]);
+    }
+    if (positionals[0] !== 'list' || positionals[1] !== 'devices') {
+        return { code: 127, stdout: '', stderr: `unsupported devicectl command: ${args.join(' ')}` };
+    }
+    const payload = JSON.stringify({ result: { devices: [] } });
+    const jsonOutIndex = args.indexOf('--json-output');
+    const jsonOutPath = jsonOutIndex === -1 ? undefined : args[jsonOutIndex + 1];
+    if (jsonOutPath && jsonOutPath !== '-') {
+        try {
+            fs.writeFileSync(jsonOutPath, payload);
+        }
+        catch (error) {
+            return {
+                code: 1,
+                stdout: '',
+                stderr: `could not write devicectl output to ${jsonOutPath}: ${error instanceof Error ? error.message : String(error)}`,
+            };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+    }
+    return { code: 0, stdout: `${payload}\n`, stderr: '' };
+}
+function simctlList(udid, simctlArgs) {
+    if (!simctlArgs.includes('-j')) {
+        return { code: 64, stdout: '', stderr: 'limrun xcrun shim only supports `xcrun simctl list -j`.' };
+    }
+    return {
+        code: 0,
+        stdout: `${JSON.stringify(toSimctlList(udid))}\n`,
+        stderr: '',
+    };
+}
+function unsupportedPathBearingCommand(command) {
+    // These commands either return local simulator filesystem paths or consume
+    // host-side media files. They need explicit staging/translation before they
+    // are safe to claim as supported.
+    if (command === 'get_app_container') {
+        return {
+            code: 64,
+            stdout: '',
+            stderr: 'limrun xcrun shim does not support get_app_container because upstream tools expect a local filesystem path.',
+        };
+    }
+    if (command === 'keychain') {
+        return { code: 64, stdout: '', stderr: 'limrun xcrun shim does not support simctl keychain in v1.' };
+    }
+    if (command === 'io') {
+        return {
+            code: 64,
+            stdout: '',
+            stderr: 'limrun xcrun shim does not support simctl io recordVideo in v1.',
+        };
+    }
+    if (command === 'push' || command === 'addmedia') {
+        return {
+            code: 64,
+            stdout: '',
+            stderr: `limrun xcrun shim does not support path-bearing simctl ${command} in v1.`,
+        };
+    }
+    return undefined;
+}
+function isLimrunTarget(value, udid) {
+    return value === udid || value === 'booted';
+}
+function simctlTarget(command, simctlArgs) {
+    if (command === 'launch') {
+        return simctlArgs.slice(1).find((arg) => !arg.startsWith('-'));
+    }
+    return simctlArgs[1];
+}
+function toSimctlList(udid) {
+    const runtimeIdentifier = 'com.apple.CoreSimulator.SimRuntime.iOS-18-0';
+    const deviceTypeIdentifier = 'com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro';
+    return {
+        devices: {
+            [runtimeIdentifier]: [
+                {
+                    availability: '(available)',
+                    dataPath: `/tmp/limrun-sim/${udid}/data`,
+                    logPath: `/tmp/limrun-sim/${udid}/logs`,
+                    isAvailable: true,
+                    name: process.env['LIMRUN_IOS_DEVICE_NAME'] || 'Limrun iPhone',
+                    state: 'Booted',
+                    udid,
+                    deviceTypeIdentifier,
+                    availabilityError: null,
+                },
+            ],
+        },
+        devicetypes: [
+            {
+                bundlePath: '',
+                identifier: deviceTypeIdentifier,
+                maxRuntimeVersion: 999999,
+                maxRuntimeVersionString: null,
+                minRuntimeVersion: 0,
+                minRuntimeVersionString: null,
+                modelIdentifier: 'iPhone17,1',
+                name: 'iPhone 16 Pro',
+                productFamily: 'iPhone',
+            },
+        ],
+        pairs: {},
+        runtimes: [
+            {
+                availability: '(available)',
+                bundlePath: '',
+                buildversion: '22A000',
+                identifier: runtimeIdentifier,
+                isInternal: false,
+                isAvailable: true,
+                name: process.env['LIMRUN_IOS_RUNTIME_NAME'] || 'iOS 18.0',
+                platform: 'iOS',
+                runtimeRoot: '',
+                supportedDeviceTypes: [],
+                version: '18.0',
+            },
+        ],
+    };
+}
+function toSimctlListApps(apps) {
+    return Object.fromEntries(apps.map((app) => [
+        app.bundleId,
+        {
+            CFBundleIdentifier: app.bundleId,
+            ...(app.name ? { CFBundleName: app.name } : {}),
+        },
+    ]));
+}
+function xcrunShimSource(options) {
+    // Keep the executable tiny: it decides whether this is a Limrun-targeted
+    // simctl call (or a devicectl device enumeration), then asks the local shim
+    // server to perform the real work. Non-Limrun calls still delegate to the
+    // host xcrun.
+    const embeddedShimUrl = options ? JSON.stringify(options.shimUrl) : 'process.env.LIMRUN_XCRUN_SHIM_URL';
+    const embeddedUdid = options ? JSON.stringify(options.udid) : 'process.env.LIMRUN_IOS_UDID';
+    return `#!/usr/bin/env node
+const http = require('node:http');
+const { spawnSync } = require('node:child_process');
+
+const args = process.argv.slice(2);
+const realXcrun = process.env.LIMRUN_REAL_XCRUN || '/usr/bin/xcrun';
+
+function delegate() {
+  const result = spawnSync(realXcrun, args, { stdio: 'inherit' });
+  if (result.error) {
+    process.stderr.write(String(result.error.message || result.error) + '\\n');
+    process.exit(127);
+  }
+  process.exit(result.status ?? 1);
+}
+
+function fail(message) {
+  process.stderr.write('limrun xcrun shim: ' + message + '\\n');
+  process.exit(64);
+}
+
+// Physical-device enumeration (e.g. Maestro's device picker) is answered by
+// the shim server; real devicectl does not exist off macOS. Every other
+// devicectl subcommand delegates. Flags can precede the subcommand
+// (devicectl --json-output <path> list devices), so match on positionals.
+function devicectlPositionals(args) {
+  const positionals = [];
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--json-output') {
+      i++;
+      continue;
+    }
+    if (args[i].startsWith('-')) continue;
+    positionals.push(args[i]);
+  }
+  return positionals;
+}
+const devicectlSubcommand = args[0] === 'devicectl' ? devicectlPositionals(args) : [];
+const isDevicectlListDevices = devicectlSubcommand[0] === 'list' && devicectlSubcommand[1] === 'devices';
+
+if (args[0] !== 'simctl' && !isDevicectlListDevices) {
+  delegate();
+}
+
+const shimUrl = ${embeddedShimUrl};
+const udid = ${embeddedUdid};
+if (!shimUrl || !udid) {
+  fail('LIMRUN_XCRUN_SHIM_URL and LIMRUN_IOS_UDID are required.');
+}
+
+function simctlTarget(command, simctlArgs) {
+  if (command === 'launch') {
+    return simctlArgs.slice(1).find((arg) => !arg.startsWith('-'));
+  }
+  return simctlArgs[1];
+}
+function isLimrunTarget(value) {
+  return value === udid || value === 'booted';
+}
+
+if (args[0] === 'simctl') {
+  const simctlArgs = args.slice(1);
+  const command = simctlArgs[0];
+  const target = simctlTarget(command, simctlArgs);
+  if (command !== 'list' && !isLimrunTarget(target)) {
+    delegate();
+  }
+}
+
+const parsed = new URL(shimUrl);
+const body = JSON.stringify({ args });
+const req = http.request(parsed, {
+  method: 'POST',
+  headers: {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(body),
+  },
+}, (res) => {
+  const chunks = [];
+  res.on('data', (chunk) => chunks.push(chunk));
+  res.on('end', () => {
+    let payload;
+    try {
+      payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch (error) {
+      process.stderr.write('limrun xcrun shim: invalid shim response\\n');
+      process.exit(1);
+    }
+    if (payload.stdout) process.stdout.write(payload.stdout);
+    if (payload.stderr) process.stderr.write(payload.stderr);
+    process.exit(typeof payload.code === 'number' ? payload.code : 1);
+  });
+});
+req.on('error', (error) => {
+  process.stderr.write('limrun xcrun shim: ' + error.message + '\\n');
+  process.exit(1);
+});
+req.end(body);
+`;
+}
+function ios_shim_listen(server, port) {
+    return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, '127.0.0.1', () => {
+            server.off('error', reject);
+            resolve();
+        });
+    });
+}
+function ios_shim_closeServer(server) {
+    return new Promise((resolve, reject) => {
+        server.close((error) => {
+            if (error) {
+                reject(error);
+            }
+            else {
+                resolve();
+            }
+        });
+    });
+}
+function readJson(req) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+        req.on('end', () => {
+            try {
+                resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+            }
+            catch (error) {
+                reject(error);
+            }
+        });
+        req.on('error', reject);
+    });
+}
+function sendJson(res, statusCode, payload) {
+    const body = JSON.stringify(payload);
+    res.writeHead(statusCode, {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(body),
+    });
+    res.end(body);
+}
+//# sourceMappingURL=ios-shim.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/ios-client.mjs
 
 
@@ -85278,9 +91794,33 @@ async function createInstanceClient(options) {
 
 
 
+
+
+
 const ACTIVE_RECORDING_FILENAME = 'recording.mp4';
+const REVERSE_TUNNEL_REMOTE_PORT_MIN = 57090;
+const REVERSE_TUNNEL_REMOTE_PORT_MAX = 57099;
+/** Default tapElement timeout; see TapElementOptions.timeoutMs. */
+const TAP_ELEMENT_TIMEOUT_MS = 90000;
 function ios_client_buildDownloadUrl(apiUrl) {
     return `${apiUrl}/files?name=${encodeURIComponent(ACTIVE_RECORDING_FILENAME)}`;
+}
+function deriveReverseTunnelUrl(apiUrl, remotePort) {
+    const url = new URL(apiUrl);
+    if (url.protocol === 'https:') {
+        url.protocol = 'wss:';
+    }
+    else if (url.protocol === 'http:') {
+        url.protocol = 'ws:';
+    }
+    else {
+        throw new Error(`Unsupported apiUrl protocol for reverse tunnel: ${url.protocol}`);
+    }
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}/reverse-tunnel`;
+    url.search = '';
+    url.hash = '';
+    url.searchParams.set('remotePort', String(remotePort));
+    return url.toString();
 }
 function parseElementTree(json) {
     return JSON.parse(json);
@@ -85570,6 +92110,9 @@ async function ios_client_createInstanceClient(options) {
     const pendingRequests = new Map();
     // Simctl uses streaming, so it needs separate handling
     const simctlExecutions = new Map();
+    const serverNotifications = new Map();
+    const xcrunShimCleanups = [];
+    const httpProxyCleanups = [];
     const stateChangeCallbacks = new Set();
     // Logger functions
     const logger = {
@@ -85613,7 +92156,7 @@ async function ios_client_createInstanceClient(options) {
         simctlExecutions.forEach((execution) => execution._handleError(new Error(reason)));
         simctlExecutions.clear();
     };
-    const cleanup = () => {
+    const cleanupConnection = () => {
         if (reconnectTimeout) {
             clearTimeout(reconnectTimeout);
             reconnectTimeout = undefined;
@@ -85630,6 +92173,53 @@ async function ios_client_createInstanceClient(options) {
             ws = undefined;
         }
     };
+    const cleanupClientResources = () => {
+        const shimCleanups = xcrunShimCleanups.splice(0);
+        for (const closeShim of shimCleanups) {
+            closeShim().catch((error) => logger.warn('Failed to close xcrun shim:', error));
+        }
+        const proxyCleanups = httpProxyCleanups.splice(0);
+        for (const closeProxy of proxyCleanups) {
+            closeProxy().catch((error) => logger.warn('Failed to close HTTP proxy:', error));
+        }
+    };
+    const cleanup = () => {
+        cleanupConnection();
+        cleanupClientResources();
+    };
+    const registerServerNotification = (type, notificationId, handler) => {
+        const handlers = serverNotifications.get(type) ?? new Map();
+        handlers.set(notificationId, handler);
+        serverNotifications.set(type, handlers);
+    };
+    const takeServerNotification = (type, notificationId) => {
+        const handlers = serverNotifications.get(type);
+        if (!handlers) {
+            return undefined;
+        }
+        const handler = handlers.get(notificationId);
+        if (!handler) {
+            return undefined;
+        }
+        handlers.delete(notificationId);
+        if (handlers.size === 0) {
+            serverNotifications.delete(type);
+        }
+        return handler;
+    };
+    const deleteServerNotification = (type, notificationId) => {
+        const handlers = serverNotifications.get(type);
+        if (!handlers) {
+            return;
+        }
+        handlers.delete(notificationId);
+        if (handlers.size === 0) {
+            serverNotifications.delete(type);
+        }
+    };
+    const clearServerNotifications = () => {
+        serverNotifications.clear();
+    };
     let pingInterval;
     const keepAliveSessionId = Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
     return new Promise((resolveConnection, rejectConnection) => {
@@ -85643,11 +92233,13 @@ async function ios_client_createInstanceClient(options) {
             if (isNonRetryableError(lastError ?? '')) {
                 logger.error(`Skipping reconnection (non-retryable error): ${lastError}`);
                 updateConnectionState('disconnected');
+                clearServerNotifications();
                 return;
             }
             if (reconnectAttempts >= maxReconnectAttempts) {
                 logger.error(`Max reconnection attempts (${maxReconnectAttempts}) reached. Giving up.`);
                 updateConnectionState('disconnected');
+                clearServerNotifications();
                 return;
             }
             const currentDelay = Math.min(reconnectDelay * Math.pow(2, reconnectAttempts), maxReconnectDelay);
@@ -85663,6 +92255,20 @@ async function ios_client_createInstanceClient(options) {
         const generateId = () => {
             return `ts-client-${Date.now()}-${Math.random().toString(36).substring(7)}`;
         };
+        const redactRequestForDebug = (request) => {
+            if (request['type'] !== 'launchApp') {
+                return 'encryptionKey' in request ? { ...request, encryptionKey: '[REDACTED]' } : request;
+            }
+            const runtime = request['runtime'];
+            return {
+                type: request['type'],
+                id: request['id'],
+                execId: request['execId'],
+                bundleId: request['bundleId'],
+                mode: request['mode'],
+                runtime: runtime ? { kind: runtime.kind, version: runtime.version } : undefined,
+            };
+        };
         // Generic request sender with timeout and response handling
         const sendRequest = (type, params = {}, transform, timeoutMs = 30000) => {
             return new Promise((resolve, reject) => {
@@ -85677,7 +92283,7 @@ async function ios_client_createInstanceClient(options) {
                 }, timeoutMs);
                 pendingRequests.set(id, transform ? { resolve, reject, timeout, transform } : { resolve, reject, timeout });
                 const request = { type, id, ...params };
-                logger.debug('Sending request:', request);
+                logger.debug('Sending request:', redactRequestForDebug(request));
                 ws.send(JSON.stringify(request), (err) => {
                     if (err) {
                         clearTimeout(timeout);
@@ -85687,6 +92293,35 @@ async function ios_client_createInstanceClient(options) {
                     }
                 });
             });
+        };
+        const splitAppLogTail = (logs) => {
+            if (logs.length === 0) {
+                return [];
+            }
+            return logs.split(/\r?\n/);
+        };
+        const handleAppExit = (message) => {
+            if (message.type !== 'appExit') {
+                return false;
+            }
+            const { execId, bundleId, logLineCount } = message;
+            if (typeof execId !== 'string' ||
+                typeof bundleId !== 'string' ||
+                typeof logLineCount !== 'number' ||
+                !Number.isInteger(logLineCount) ||
+                logLineCount < 0) {
+                logger.warn('Received malformed appExit message:', message);
+                return true;
+            }
+            const notification = takeServerNotification('appExit', execId);
+            if (!notification) {
+                logger.debug(`Received appExit for unknown or already handled execId: ${execId}`);
+                return true;
+            }
+            void notification(message).catch((error) => {
+                logger.error(`Error processing appExit notification for execId ${execId}:`, error);
+            });
+            return true;
         };
         // Response handlers - transform raw responses to typed results
         const responseHandlers = {
@@ -85700,6 +92335,7 @@ async function ios_client_createInstanceClient(options) {
             tapElementResult: (msg) => ({
                 elementLabel: msg.elementLabel,
                 elementType: msg.elementType,
+                method: msg.method,
             }),
             incrementElementResult: (msg) => ({ elementLabel: msg.elementLabel }),
             decrementElementResult: (msg) => ({ elementLabel: msg.elementLabel }),
@@ -85723,8 +92359,19 @@ async function ios_client_createInstanceClient(options) {
                 url: msg.url || '',
                 bundleId: msg.bundleId || '',
             }),
+            keychainExportResult: () => undefined,
+            keychainImportResult: (msg) => ({
+                durationMs: msg.durationMs ?? 0,
+            }),
             startVideoRecordingResult: () => undefined,
             stopVideoRecordingResult: () => undefined,
+            cameraControlResult: () => undefined,
+            playOnMicrophoneResult: (msg) => ({
+                duration: msg.duration ?? 0,
+                once: msg.once ?? false,
+            }),
+            stopMicrophonePlaybackResult: () => undefined,
+            microphoneStatusResult: (msg) => msg.status ?? { source: 'silence' },
             setOrientationResult: () => undefined,
             scrollResult: () => undefined,
             performActionsResult: (msg) => ({
@@ -85742,7 +92389,7 @@ async function ios_client_createInstanceClient(options) {
             }),
         };
         const setupWebSocket = () => {
-            cleanup();
+            cleanupConnection();
             updateConnectionState('connecting');
             const proxyAgent = nodeProxyTransport.getWebSocketAgent(endpointWebSocketUrl);
             ws = new WebSocket(endpointWebSocketUrl, proxyAgent ? { agent: proxyAgent } : {});
@@ -85753,6 +92400,9 @@ async function ios_client_createInstanceClient(options) {
                 }
                 catch (e) {
                     logger.error({ data, error: e }, 'Failed to parse JSON message');
+                    return;
+                }
+                if (handleAppExit(message)) {
                     return;
                 }
                 // Handle simctl streaming separately (it uses multiple messages per request)
@@ -85839,6 +92489,7 @@ async function ios_client_createInstanceClient(options) {
                     cleanup();
                     updateConnectionState('disconnected');
                     failPendingRequests('Non-retryable error');
+                    clearServerNotifications();
                     logger.debug('Non-retryable error. Closing connection.');
                 }
             });
@@ -85885,23 +92536,37 @@ async function ios_client_createInstanceClient(options) {
                         listApps,
                         openUrl,
                         installApp,
+                        saveKeychain,
+                        restoreKeychain,
                         setOrientation,
                         scroll,
                         performActions,
                         startRecording,
                         stopRecording,
+                        playOnMicrophone,
+                        stopMicrophonePlayback,
+                        microphoneStatus,
                         keepAlive,
                         syncApp,
                         setStoreKitConfig,
                         clearStoreKitConfig,
                         discoverStoreKitConfig,
+                        softReset,
+                        startReverseTunnel,
+                        startHttpProxy,
+                        startForwardHttpProxy,
                         disconnect,
                         getConnectionState,
                         onConnectionStateChange,
                         simctl,
                         xcrun,
+                        startXcrunShim,
                         xcodebuild,
-                        cp,
+                        pushFile,
+                        pullFile,
+                        deleteFile,
+                        setCameraVideo,
+                        clearCameraVideo,
                         lsof,
                         deviceInfo: cachedDeviceInfo,
                     });
@@ -85939,8 +92604,8 @@ async function ios_client_createInstanceClient(options) {
         const tapWithScreenSize = (x, y, screenWidth, screenHeight) => {
             return sendRequest('tap', { x, y, screenWidth, screenHeight });
         };
-        const tapElement = (selector) => {
-            return sendRequest('tapElement', { selector });
+        const tapElement = (selector, options) => {
+            return sendRequest('tapElement', { selector, activate: options?.activate }, undefined, options?.timeoutMs ?? TAP_ELEMENT_TIMEOUT_MS);
         };
         const incrementElement = (selector) => {
             return sendRequest('incrementElement', { selector });
@@ -85949,7 +92614,15 @@ async function ios_client_createInstanceClient(options) {
             return sendRequest('decrementElement', { selector });
         };
         const setElementValue = (text, selector) => {
-            return sendRequest('setElementValue', { text, selector });
+            // No selector targets the focused element; the server resolves it.
+            // JSON IPC turns undefined into null, so normalize back: the payload
+            // must omit the selector key, not send null.
+            const target = selector ?? undefined;
+            return sendRequest('setElementValue', {
+                text,
+                selector: target,
+                focused: target ? undefined : true,
+            });
         };
         const typeText = (text, pressEnter) => {
             return sendRequest('typeText', { text, pressEnter });
@@ -85960,8 +92633,53 @@ async function ios_client_createInstanceClient(options) {
         const toggleKeyboard = () => {
             return sendRequest('toggleKeyboard');
         };
-        const launchApp = (bundleId, mode) => {
-            return sendRequest('launchApp', { bundleId, mode });
+        const launchApp = (bundleId, modeOrOptions) => {
+            const launchOptions = typeof modeOrOptions === 'string' ? { mode: modeOrOptions } : modeOrOptions ?? {};
+            const requestedMode = typeof modeOrOptions === 'object' ?
+                modeOrOptions.mode
+                : launchOptions.mode;
+            if (launchOptions.runtime && requestedMode === 'ForegroundIfRunning') {
+                return Promise.reject(new Error('launchApp runtime launches require RelaunchIfRunning so runtime injection is applied.'));
+            }
+            const mode = launchOptions.runtime ? 'RelaunchIfRunning' : launchOptions.mode;
+            const onExit = launchOptions.onExit;
+            const execId = onExit ? generateId() : undefined;
+            if (execId && onExit) {
+                registerServerNotification('appExit', execId, async (message) => {
+                    const { bundleId, logLineCount } = message;
+                    if (typeof bundleId !== 'string' ||
+                        typeof logLineCount !== 'number' ||
+                        !Number.isInteger(logLineCount) ||
+                        logLineCount < 0) {
+                        logger.warn(`Received malformed appExit payload for execId ${execId}:`, message);
+                        return;
+                    }
+                    let logs = [];
+                    try {
+                        logs = splitAppLogTail(await sendRequest('appLogTail', { bundleId, lines: logLineCount }));
+                    }
+                    catch (error) {
+                        logger.error(`Failed to fetch app logs for exit execId ${execId}:`, error);
+                    }
+                    try {
+                        await onExit(logs);
+                    }
+                    catch (error) {
+                        logger.error(`Error in onExit callback for execId ${execId}:`, error);
+                    }
+                });
+            }
+            return sendRequest('launchApp', {
+                bundleId,
+                mode,
+                runtime: launchOptions.runtime,
+                execId,
+            }).catch((error) => {
+                if (execId) {
+                    deleteServerNotification('appExit', execId);
+                }
+                throw error;
+            });
         };
         const terminateApp = (bundleId) => {
             return sendRequest('terminateApp', { bundleId });
@@ -85990,7 +92708,13 @@ async function ios_client_createInstanceClient(options) {
                 url,
                 md5: options?.md5,
                 launchMode: options?.launchMode,
-            });
+            }, undefined, options?.timeoutMs ?? 120000);
+        };
+        const saveKeychain = async (keychainOptions) => {
+            await sendRequest('exportKeychain', { url: keychainOptions.url, encryptionKey: keychainOptions.encryptionKey }, undefined, 120000);
+        };
+        const restoreKeychain = async (keychainOptions) => {
+            return sendRequest('importKeychain', { url: keychainOptions.url, encryptionKey: keychainOptions.encryptionKey }, undefined, 120000);
         };
         const setOrientation = (orientation) => {
             return sendRequest('setOrientation', { orientation });
@@ -86031,6 +92755,23 @@ async function ios_client_createInstanceClient(options) {
             }
             return downloadUrl;
         };
+        const playOnMicrophone = async (audioPath, microphoneOptions) => {
+            if (!audioPath) {
+                throw new Error('path must be a non-empty string');
+            }
+            // JSON.stringify drops undefined values, so an unset `once` is
+            // simply omitted from the wire message (host defaults to looping).
+            return sendRequest('playOnMicrophone', {
+                path: audioPath,
+                once: microphoneOptions?.once,
+            });
+        };
+        const stopMicrophonePlayback = async () => {
+            await sendRequest('stopMicrophonePlayback');
+        };
+        const microphoneStatus = async () => {
+            return sendRequest('microphoneStatus');
+        };
         const keepAlive = () => {
             if (!ws || ws.readyState !== WebSocket.OPEN) {
                 return;
@@ -86041,7 +92782,9 @@ async function ios_client_createInstanceClient(options) {
             }));
         };
         const syncApp = async (localAppBundlePath, opts) => {
-            const infoPlistPath = path.join(localAppBundlePath, 'Info.plist');
+            const preparedApp = await prepareAppBundlePath(localAppBundlePath);
+            const appBundlePath = preparedApp.appPath;
+            const infoPlistPath = path.join(appBundlePath, 'Info.plist');
             const infoPlistStat = await fs.promises.stat(infoPlistPath).catch(() => null);
             if (!infoPlistStat?.isFile()) {
                 throw new Error(`The folder is not a valid app bundle: missing Info.plist at ${infoPlistPath}`);
@@ -86049,48 +92792,78 @@ async function ios_client_createInstanceClient(options) {
             if (!cachedDeviceInfo) {
                 throw new Error('Device info not available yet; wait for client connection to be established.');
             }
-            const resolvedPath = path.resolve(localAppBundlePath);
+            const resolvedPath = path.resolve(preparedApp.cacheIdentityPath);
             const folderName = path.basename(resolvedPath);
             const hash = crypto.createHash('sha1').update(resolvedPath).digest('hex').slice(0, 8);
             const cacheKey = `limsync-cache-${folderName}-${hash}`;
             const basisCacheDir = opts?.basisCacheDir ?? path.join(os.tmpdir(), cacheKey);
+            const shouldWatch = opts?.watch ?? true;
+            const syncLog = (level, msg) => {
+                switch (level) {
+                    case 'debug':
+                        logger.debug(msg);
+                        break;
+                    case 'info':
+                        logger.info(msg);
+                        break;
+                    case 'warn':
+                        logger.warn(msg);
+                        break;
+                    case 'error':
+                        logger.error(msg);
+                        break;
+                    default:
+                        logger.info(msg);
+                        break;
+                }
+            };
             const folderSyncOpts = {
                 apiUrl: options.apiUrl,
                 token: options.token,
                 udid: cacheKey,
-                ignoreFn: await createIgnoreFn(localAppBundlePath, { basisCacheDir }),
+                ignoreFn: await createIgnoreFn(appBundlePath, { basisCacheDir, log: syncLog }),
                 basisCacheDir,
-                log: (level, msg) => {
-                    switch (level) {
-                        case 'debug':
-                            logger.debug(msg);
-                            break;
-                        case 'info':
-                            logger.info(msg);
-                            break;
-                        case 'warn':
-                            logger.warn(msg);
-                            break;
-                        case 'error':
-                            logger.error(msg);
-                            break;
-                        default:
-                            logger.info(msg);
-                            break;
-                    }
-                },
+                log: syncLog,
                 install: opts?.install ?? true,
-                maxPatchBytes: opts?.maxPatchBytes ?? 4 * 1024 * 1024,
                 launchMode: opts?.launchMode ?? 'ForegroundIfRunning',
-                watch: opts?.watch ?? true,
+                watch: preparedApp.isArchive ? false : shouldWatch,
+                ...(opts?.onSyncComplete ? { onSyncComplete: opts.onSyncComplete } : {}),
             };
-            return await syncFolder(localAppBundlePath, folderSyncOpts);
+            const result = await syncFolder(appBundlePath, folderSyncOpts);
+            if (!preparedApp.isArchive || !preparedApp.archivePath || !shouldWatch) {
+                return result;
+            }
+            const archiveWatcher = watchAppArchive({
+                archivePath: preparedApp.archivePath,
+                log: syncLog,
+                onExtracted: async () => {
+                    // syncFolder fires onSyncComplete itself, so archive re-syncs
+                    // surface through the same callback.
+                    await syncFolder(appBundlePath, folderSyncOpts);
+                },
+            });
+            return {
+                ...result,
+                stopWatching: async () => {
+                    await archiveWatcher.close();
+                },
+            };
         };
         const lsof = () => {
             return sendRequest('listOpenFiles', { kind: 'unix' });
         };
         const xcrun = (args) => {
             return sendRequest('xcrun', { args });
+        };
+        const startXcrunShim = async () => {
+            const shim = await startClientXcrunShim({
+                deviceInfo: cachedDeviceInfo,
+                listApps,
+                simctl,
+                syncApp,
+            });
+            xcrunShimCleanups.push(shim.close);
+            return shim.dir;
         };
         const xcodebuild = (args) => {
             return sendRequest('xcodebuild', { args });
@@ -86148,9 +92921,19 @@ async function ios_client_createInstanceClient(options) {
             });
             return execution;
         };
-        const cp = async (name, filePath) => {
+        const buildFilesUrl = (name, opts) => {
+            const params = new URLSearchParams({ name });
+            if (opts?.bundleId) {
+                params.set('bundleId', opts.bundleId);
+                if (opts.containerType) {
+                    params.set('containerType', opts.containerType);
+                }
+            }
+            return `${options.apiUrl}/files?${params.toString()}`;
+        };
+        const pushFile = async (filePath, destination, opts) => {
             const fileStream = fs.createReadStream(filePath);
-            const uploadUrl = `${options.apiUrl}/files?name=${encodeURIComponent(name)}`;
+            const uploadUrl = buildFilesUrl(destination, opts);
             try {
                 // Node's fetch (undici) supports streaming request bodies but TS DOM types may not include
                 // `duplex` and may not accept Node ReadStreams as BodyInit in some configs.
@@ -86177,14 +92960,56 @@ async function ios_client_createInstanceClient(options) {
                 throw err;
             }
         };
+        const pullFile = async (name, opts) => {
+            const response = await nodeProxyTransport.fetch(buildFilesUrl(name, opts), {
+                method: 'GET',
+                headers: {
+                    Authorization: `Bearer ${options.token}`,
+                },
+            });
+            if (!response.ok) {
+                const errorBody = await response.text();
+                throw new Error(`Download of '${name}' failed: ${response.status} ${errorBody}`);
+            }
+            return Buffer.from(await response.arrayBuffer());
+        };
+        const deleteFile = async (name, opts) => {
+            const response = await nodeProxyTransport.fetch(buildFilesUrl(name, opts), {
+                method: 'DELETE',
+                headers: {
+                    Authorization: `Bearer ${options.token}`,
+                },
+            });
+            if (!response.ok) {
+                const errorBody = await response.text();
+                throw new Error(`Deletion of '${name}' failed: ${response.status} ${errorBody}`);
+            }
+        };
+        const setCameraVideo = async (filePath, cameraOptions) => {
+            // Fixed prefix so repeat calls with the same file overwrite the
+            // previous upload instead of accumulating staging files.
+            const destination = `limrun-camera-${path.basename(filePath)}`;
+            const remotePath = await pushFile(filePath, destination);
+            await sendRequest('cameraControl', {
+                action: 'setSource',
+                source: 'video',
+                arg: remotePath,
+                loop: cameraOptions?.loop ?? true,
+            });
+        };
+        const clearCameraVideo = () => {
+            return sendRequest('cameraControl', { action: 'reset' });
+        };
         const setStoreKitConfig = async (bundleId, storekit) => {
             const body = Buffer.isBuffer(storekit) ? storekit : Buffer.from(storekit);
             const url = `${options.apiUrl}/payments/storeKitConfigs/${encodeURIComponent(bundleId)}`;
+            // No manual Content-Length: fetch computes it from the Buffer, and setting
+            // it too makes Node 22's built-in fetch send a duplicate that the npm undici
+            // proxy dispatcher rejects whenever HTTP(S)_PROXY is set.
             const response = await nodeProxyTransport.fetch(url, {
                 method: 'PUT',
                 headers: {
                     'Content-Type': 'application/octet-stream',
-                    'Content-Length': body.length.toString(),
                     Authorization: `Bearer ${options.token}`,
                 },
                 body: body,
@@ -86240,11 +93065,76 @@ async function ios_client_createInstanceClient(options) {
                 clearTimeout(timer);
             }
         };
+        const softReset = async (bundleId, resetOptions) => {
+            const body = { bundleId };
+            if (resetOptions?.strategy) {
+                body.strategy = resetOptions.strategy;
+            }
+            const url = `${options.apiUrl}/softReset`;
+            const response = await nodeProxyTransport.fetch(url, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${options.token}`,
+                },
+                body: JSON.stringify(body),
+            });
+            if (!response.ok) {
+                const errorBody = await response.text();
+                throw new Error(`softReset failed: ${response.status} ${errorBody}`);
+            }
+            const result = (await response.json());
+            const out = {
+                strategy: result.strategy,
+                bundleId: result.bundleId,
+                durationMs: result.durationMs,
+            };
+            if (result.itemsCleared !== undefined) {
+                out.itemsCleared = result.itemsCleared;
+            }
+            return out;
+        };
+        const startReverseTunnel = async (tunnelOptions) => {
+            assertPort(tunnelOptions.remotePort, 'remotePort', REVERSE_TUNNEL_REMOTE_PORT_MIN, REVERSE_TUNNEL_REMOTE_PORT_MAX);
+            const localPort = tunnelOptions.localPort ?? tunnelOptions.remotePort;
+            assertPort(localPort, 'localPort', 1, 65535);
+            const remoteURL = deriveReverseTunnelUrl(options.apiUrl, tunnelOptions.remotePort);
+            return startReverseTcpTunnel(remoteURL, options.token, {
+                localHost: tunnelOptions.localHost ?? '127.0.0.1',
+                localPort,
+                logLevel: tunnelOptions.logLevel ?? logLevel,
+            });
+        };
+        const startHttpProxy = async (proxyOptions) => {
+            assertPort(proxyOptions.localPort, 'localPort', 1, 65535);
+            const proxy = await startLocalHttpProxy({
+                localPort: proxyOptions.localPort,
+                remoteBaseUrl: proxyOptions.remoteBaseUrl,
+                headers: {
+                    authorization: `Bearer ${options.token}`,
+                },
+            });
+            httpProxyCleanups.push(proxy.close);
+            return proxy.port;
+        };
+        const startForwardHttpProxy = async (proxyOptions) => {
+            assertPort(proxyOptions.matchPort, 'matchPort', 1, 65535);
+            const proxy = await startLocalForwardHttpProxy({
+                matchPort: proxyOptions.matchPort,
+                remoteBaseUrl: proxyOptions.remoteBaseUrl,
+                headers: {
+                    authorization: `Bearer ${options.token}`,
+                },
+            });
+            httpProxyCleanups.push(proxy.close);
+            return proxy.port;
+        };
         const disconnect = () => {
             intentionalDisconnect = true;
             cleanup();
             updateConnectionState('disconnected');
             failPendingRequests('Intentional disconnect');
+            clearServerNotifications();
             logger.debug('Intentionally disconnected from WebSocket.');
         };
         const getConnectionState = () => {
@@ -86260,8 +93150,523 @@ async function ios_client_createInstanceClient(options) {
     });
 }
 //# sourceMappingURL=ios-client.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/ios-maestro.mjs
+
+
+
+const MAESTRO_RUNNER_BUNDLE_ID = 'dev.mobile.maestro-driver-iosUITests.xctrunner';
+/** Port the patched Maestro XCTest runner listens on inside the simulator. */
+const MAESTRO_RUNNER_PORT = 22087;
+// Maestro installs as a .bat/.cmd wrapper on Windows, which spawn can only
+// execute through a shell.
+const maestroSpawnOptions = { shell: process.platform === 'win32' };
+/**
+ * Wire a locally installed stock Maestro CLI to this instance's remote XCTest
+ * runner: starts the xcrun shim and an HTTP forward proxy, and returns the
+ * environment and `maestro test` arguments that route the driver traffic to
+ * the remote runner. Both are torn down when the client disconnects.
+ *
+ * Maestro's driver talks plain HTTP to 127.0.0.1:<driverPort>. Nothing listens
+ * there: the JVM proxy settings route those requests (absolute-form) to the
+ * forward proxy, which rewrites them to the remote runner and passes other
+ * targets through.
+ */
+async function prepareMaestroRun(client, options) {
+    const [maestroVersion, shimDir] = await Promise.all([detectMaestroVersion(), client.startXcrunShim()]);
+    // Maestro 2.5.x hardcodes driver port 7001 and has no --driver-host-port
+    // flag; 2.6+ picks a random port unless the flag is passed.
+    const withDriverHostPortFlag = supportsDriverHostPort(maestroVersion);
+    const driverPort = withDriverHostPortFlag ? await findFreePort() : 7001;
+    const proxyPort = await client.startForwardHttpProxy({
+        remoteBaseUrl: options.runnerUrl,
+        matchPort: driverPort,
+    });
+    const maestroOpts = [
+        process.env['MAESTRO_OPTS'],
+        `-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=${proxyPort} -Dhttp.nonProxyHosts=`,
+    ]
+        .filter(Boolean)
+        .join(' ');
+    return {
+        maestroVersion,
+        driverPort,
+        env: {
+            MAESTRO_OPTS: maestroOpts,
+            PATH: `${shimDir}${path.delimiter}${process.env['PATH'] ?? ''}`,
+            USE_XCODE_TEST_RUNNER: '1',
+        },
+        args: [
+            '--platform',
+            'ios',
+            '--device',
+            client.deviceInfo.udid,
+            '--no-reinstall-driver',
+            ...(withDriverHostPortFlag ? ['--driver-host-port', String(driverPort)] : []),
+        ],
+    };
+}
+/** Poll the remote Maestro XCTest runner until it responds, e.g. right after launching it. */
+async function waitForMaestroRunner(runnerUrl, token, timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (await isMaestroRunnerRunning(runnerUrl, token)) {
+            return true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    return false;
+}
+/** Probe the remote Maestro XCTest runner's /status endpoint. */
+async function isMaestroRunnerRunning(runnerUrl, token) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    try {
+        const response = await fetch(`${runnerUrl}/status`, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: controller.signal,
+        });
+        return response.ok;
+    }
+    catch {
+        return false;
+    }
+    finally {
+        // Also on failure: a pending timer keeps the event loop alive.
+        clearTimeout(timeout);
+    }
+}
+function detectMaestroVersion() {
+    return new Promise((resolve, reject) => {
+        execFile('maestro', ['--version'], { encoding: 'utf8', ...maestroSpawnOptions }, (error, stdout) => {
+            if (error) {
+                reject(new Error('Failed to run `maestro --version`. Install the Maestro CLI first: https://docs.maestro.dev/getting-started/installing-maestro'));
+                return;
+            }
+            // stdout only: update notices can also start with a version string and
+            // land on stderr or after the real version.
+            const version = stdout
+                .split('\n')
+                .map((line) => line.trim())
+                .find((line) => /^\d+\.\d+\.\d+/.test(line));
+            if (!version) {
+                reject(new Error('Could not parse the Maestro CLI version from `maestro --version` output.'));
+                return;
+            }
+            resolve(version);
+        });
+    });
+}
+function supportsDriverHostPort(version) {
+    const [major = 0, minor = 0] = version.split('.').map((part) => Number.parseInt(part, 10) || 0);
+    return major > 2 || (major === 2 && minor >= 6);
+}
+// Finds a free port and releases it immediately: Maestro validates that the
+// driver port is bindable, so it must stay unbound on our side.
+function findFreePort() {
+    return new Promise((resolve, reject) => {
+        const server = net.createServer();
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+            const address = server.address();
+            if (!address || typeof address === 'string') {
+                server.close();
+                reject(new Error('Failed to find a free port.'));
+                return;
+            }
+            server.close(() => resolve(address.port));
+        });
+    });
+}
+//# sourceMappingURL=ios-maestro.mjs.map
+;// CONCATENATED MODULE: ./node_modules/@limrun/api/rbe-workspace.mjs
+
+
+/**
+ * Generates the .limrun/ workspace companion for Limrun remote execution: a Bazel
+ * package pinning the remote fleet's Xcode version and an rc fragment with the
+ * remote-execution flags under the `limrun` config. The caller learns the
+ * fleet's version key from the instance's RBE status, so the generated config
+ * always matches the fleet without any user action; regenerating the files
+ * after a fleet Xcode upgrade refreshes the pin.
+ */
+const LIMRUN_DIR = '.limrun';
+const TRY_IMPORT_LINE = 'try-import %workspace%/.limrun/bazelrc';
+const TRY_IMPORT_COMMENT = '# Added by Limrun remote-execution setup: loads the generated config.';
+const WORKSPACE_MARKERS = (/* unused pure expression or super */ null && (['MODULE.bazel', 'WORKSPACE', 'WORKSPACE.bazel']));
+/**
+ * Finds the Bazel workspace root by walking up from `startDir` to the first
+ * ancestor containing a MODULE.bazel / WORKSPACE / WORKSPACE.bazel, mirroring
+ * how Bazel itself locates the workspace when run from a subdirectory. Returns
+ * null when no workspace is found up to the filesystem root. The generated
+ * `.limrun/` and the `try-import` must live at this root, since `%workspace%`
+ * in bazelrc resolves here regardless of the directory the build is run from.
+ */
+function findBazelWorkspaceRoot(startDir) {
+    let dir = path.resolve(startDir);
+    for (;;) {
+        if (WORKSPACE_MARKERS.some((m) => fs.existsSync(path.join(dir, m)))) {
+            return dir;
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) {
+            return null;
+        }
+        dir = parent;
+    }
+}
+const APP_RULE_RE = /\b(?:ios|macos|tvos|watchos)_application\s*\(/;
+const TARGET_NAME_RE = /^\s*name\s*=\s*"([^"]+)"/;
+const TARGET_SCAN_SKIP_DIRS = new Set(['.git', 'node_modules', '.limrun']);
+/**
+ * Best-effort guess of a single buildable app target to show in the printed
+ * build command, so it reads `//App` instead of a `//your:target` placeholder.
+ * Scans the workspace's BUILD files (buildifier-formatted) for apple
+ * `*_application` rules (no bazel invocation) and returns the label in short
+ * form (`//pkg` when the target name matches the package's last segment).
+ * Returns null when there are zero or multiple candidates (ambiguous → caller
+ * keeps the placeholder).
+ */
+function inferBuildTarget(workspaceRoot) {
+    const found = [];
+    const walk = (dir) => {
+        if (found.length > 1)
+            return; // already ambiguous; stop early
+        let entries;
+        try {
+            entries = external_fs_.readdirSync(dir, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+        for (const entry of entries) {
+            if (entry.isDirectory()) {
+                if (TARGET_SCAN_SKIP_DIRS.has(entry.name) || entry.name.startsWith('bazel-'))
+                    continue;
+                walk(external_path_namespaceObject.join(dir, entry.name));
+            }
+            else if (entry.name === 'BUILD' || entry.name === 'BUILD.bazel') {
+                collectAppTargets(external_path_namespaceObject.join(dir, entry.name), workspaceRoot, found);
+            }
+        }
+    };
+    walk(workspaceRoot);
+    return found.length === 1 ? found[0] : null;
+}
+/** Appends `//pkg[:name]` labels of apple application rules in one BUILD file. */
+function collectAppTargets(buildFile, workspaceRoot, out) {
+    let content;
+    try {
+        content = external_fs_.readFileSync(buildFile, 'utf8');
+    }
+    catch {
+        return;
+    }
+    const pkg = external_path_namespaceObject.relative(workspaceRoot, external_path_namespaceObject.dirname(buildFile)).split(external_path_namespaceObject.sep).join('/');
+    let inAppRule = false;
+    for (const line of content.split('\n')) {
+        // Skip comment lines so a commented-out `# ios_application(` can't start a
+        // phantom rule (and a commented `# name = ...` can't be captured), which
+        // would otherwise leave inAppRule set and mislabel a later rule's name.
+        if (line.trimStart().startsWith('#'))
+            continue;
+        if (!inAppRule) {
+            if (APP_RULE_RE.test(line))
+                inAppRule = true;
+            continue;
+        }
+        const match = line.match(TARGET_NAME_RE);
+        if (match) {
+            const name = match[1];
+            const last = pkg.split('/').pop();
+            out.push(pkg === '' || pkg === '.' ? `//:${name}`
+                : last === name ? `//${pkg}`
+                    : `//${pkg}:${name}`);
+            inAppRule = false;
+        }
+        else if (/^\)/.test(line)) {
+            inAppRule = false; // rule closed before a name line we could read
+        }
+    }
+}
+/**
+ * Reads the workspace's pinned Bazel major version from `.bazelversion`, or
+ * null when the file is absent or its first line has no leading integer.
+ *
+ * Used to decide whether the generated BUILD must `load` the Xcode rules from
+ * apple_support: in Bazel 9 they are no longer native globals and must be
+ * loaded, while in Bazel 8 they ARE native globals and the apple_support rule
+ * impls `fail()` on the unmigrated Bazel, so loading them there breaks
+ * analysis. The generator runs in the workspace on the client, so the file is
+ * the authoritative signal for the Bazel that bazelisk will launch.
+ */
+function detectBazelMajorVersion(workspaceDir) {
+    try {
+        const raw = external_fs_.readFileSync(external_path_namespaceObject.join(workspaceDir, '.bazelversion'), 'utf8');
+        const firstLine = (raw.split('\n', 1)[0] ?? '').trim();
+        const match = firstLine.match(/^(\d+)/);
+        return match ? Number(match[1]) : null;
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * Whether to treat the workspace as Bazel 9+ for RBE config: true when the
+ * detected major version is >= 9, OR unknown (no `.bazelversion` means bazelisk
+ * runs the latest release, which is 9+). This single predicate decides both
+ * emitting the apple_support Xcode-rule loads and surfacing the SHA256 digest
+ * hint, so the two stay in lockstep.
+ */
+function isBazel9OrLater(bazelMajor) {
+    return bazelMajor === null || bazelMajor >= 9;
+}
+/** Major.minor short alias (e.g. "26.4") used for the SDK default and --xcode_version. */
+function shortVersion(versionKey) {
+    const parts = versionKey.split('.');
+    if (parts.length < 3) {
+        throw new Error(`unexpected Xcode version key from the instance: ${versionKey}`);
+    }
+    return `${parts[0]}.${parts[1]}`;
+}
+/** Renders one xcode_version rule from a major.minor.patch.build version key. */
+function renderXcodeVersionRule(name, versionKey) {
+    // shortVersion validates the key shape (major.minor.patch[.build]) and yields
+    // the major.minor used for both the SDK defaults and the short alias.
+    const sdk = shortVersion(versionKey);
+    const parts = versionKey.split('.');
+    const fullAlias = `${parts[0]}.${parts[1]}.${parts[2]}`;
+    return `xcode_version(
+    name = "${name}",
+    aliases = [
+        "${sdk}",
+        "${fullAlias}",
+    ],
+    default_ios_sdk_version = "${sdk}",
+    default_macos_sdk_version = "${sdk}",
+    default_tvos_sdk_version = "${sdk}",
+    default_watchos_sdk_version = "${sdk}",
+    version = "${versionKey}",
+)`;
+}
+/**
+ * Renders an `available_xcodes` set with a single member that is also its
+ * mandatory default. Both sets the BUILD file emits (remote, local) are
+ * single-version sets of this shape, pointing at the same fleet pin.
+ */
+function renderAvailableXcodes(name, target) {
+    return `available_xcodes(
+    name = "${name}",
+    default = "${target}",
+    versions = ["${target}"],
+)`;
+}
+/**
+ * Renders the generated Bazel package pinning the Xcode version to the fleet's.
+ *
+ * remoteVersionKey is the fleet's `xcodebuild -version` in major.minor.patch.build
+ * form (e.g. 26.4.0.17E192).
+ *
+ * Uses Bazel's remote/local `xcode_config` split with BOTH sets pointing at the
+ * SAME fleet pin (rather than a single `default=/versions=` bucket, which
+ * resolves with availability UNKNOWN and leaves Apple/Swift actions eligible for
+ * local execution). With local == remote, `--xcode_version` resolves as
+ * "mutually available" (BOTH), which declares up front that this build uses only
+ * the fleet's Xcode AND keeps apple_support from emitting its remote-only
+ * "...specified, but it is not available locally..." DEBUG notice (that notice
+ * fires only when the pinned version is in `remote_versions` but not
+ * `local_versions`).
+ *
+ * We intentionally do NOT name the client's own local Xcode: under
+ * `--config=limrun` every action runs remotely (`--spawn_strategy=remote` +
+ * `--noremote_local_fallback`), so a local DEVELOPER_DIR is never resolved.
+ * Declaring a distinct local version would only reintroduce that DEBUG notice on
+ * a client whose Xcode differs from the fleet's. (The fleet pin is used, not
+ * Bazel's `@local_config_xcode//:host_available_xcodes`: that repo is not
+ * visible from the main module under bzlmod and is never generated off-darwin.)
+ *
+ * When `emitLoads` is true (Bazel 9+), the Xcode rules are loaded from
+ * apple_support; on Bazel 8 they are native globals and MUST NOT be loaded
+ * (the apple_support rule impls fail on the unmigrated Bazel).
+ */
+function renderXcodeConfigBuild(remoteVersionKey, emitLoads) {
+    // Bazel 9 migrated xcode_version/available_xcodes/xcode_config out of native
+    // globals into apple_support; they must be loaded there. The repo_name
+    // @build_bazel_apple_support is the apple_support module convention.
+    const loads = emitLoads ?
+        `load("@build_bazel_apple_support//xcode:xcode_version.bzl", "xcode_version")
+load("@build_bazel_apple_support//xcode:available_xcodes.bzl", "available_xcodes")
+load("@build_bazel_apple_support//xcode:xcode_config.bzl", "xcode_config")
+
+`
+        : '';
+    const remoteRule = renderXcodeVersionRule('remote_xcode', remoteVersionKey);
+    return `# Generated by lim xcode rbe. Do not edit; rerun the command to refresh.
+#
+# Pins the Xcode version Bazel uses to the limrun fleet's Xcode, independent of
+# any Xcode installed on this machine. Both the remote and local sets point at
+# the SAME pin so --xcode_version resolves as mutually available (no
+# apple_support remote-only DEBUG notice); under --config=limrun all actions run
+# remotely, so a local DEVELOPER_DIR is never resolved. Selected via
+# .limrun/bazelrc (--config=limrun).
+${loads}${remoteRule}
+
+# Both sets point at the single fleet pin.
+${renderAvailableXcodes('remote_xcodes', ':remote_xcode')}
+
+${renderAvailableXcodes('local_xcodes', ':remote_xcode')}
+
+xcode_config(
+    name = "remote_xcode_config",
+    remote_versions = ":remote_xcodes",
+    local_versions = ":local_xcodes",
+)
+`;
+}
+/**
+ * Renders the rc fragment with the remote-execution flags under
+ * --config=limrun.
+ *
+ * - `--remote_cache=` (empty) clears any workspace-level `--remote_cache`. The
+ *   limrun executor carries its own CAS, so a separate cache backend (e.g. a
+ *   repo pointing `--remote_cache` at BuildBuddy/EngFlow) splits inputs and
+ *   outputs across two stores the executor cannot reconcile, surfacing as "Lost
+ *   inputs no longer available remotely". Emptying it under --config=limrun
+ *   routes caching back to the executor's CAS while leaving the repo's non-limrun
+ *   builds (where that cache is valid) untouched.
+ * - The `--bes_*` flags stream the Build Event Protocol to the daemon's BES
+ *   service, co-hosted on the same RBE frontend as the executor (hence the same
+ *   `127.0.0.1:${port}`), powering the live + persisted console.
+ *   `--bes_upload_mode=nowait_for_upload_complete` keeps the current build from
+ *   blocking at exit on the BES upload (the wait moves to the start of the next
+ *   invocation, bounded by `--bes_timeout`), while streams stay complete/acked
+ *   for the persisted record. An older daemon without the BES service registered
+ *   answers PublishBuildEvent with a non-fatal warning, so the flags are safe
+ *   ahead of the image rollout.
+ * - `--xcode_version` pins the fleet's version: without it, a mac client
+ *   lacking that exact version has no mutual version and silently falls back
+ *   to its LOCAL default, shipping the wrong version to the remote worker via
+ *   XCODE_VERSION_OVERRIDE (the worker then rejects it).
+ * - `--strategy=SwiftCompile=remote` / `--strategy=Genrule=remote` override
+ *   mnemonic-specific strategies a workspace may pin (rules_swift defaults
+ *   SwiftCompile to a local persistent `worker`; repos often pin Genrule to
+ *   `standalone`). Those run locally and break RBE: a local Swift worker can't
+ *   run on a Linux client at all, and on a mac it would demand the fleet's
+ *   Xcode locally. --spawn_strategy=remote does not override per-mnemonic
+ *   pins, so these explicit overrides are required.
+ * - `--ios_multi_cpus=sim_arm64` pins the app to the **arm64 iOS simulator**.
+ *   Limrun's Mac fleet (workers and the attached simulators) is Apple Silicon,
+ *   so the build product must be arm64. Without this, the simulator cpu follows
+ *   the CLIENT's Bazel default (`sim_arm64` on an Apple Silicon Mac, but
+ *   `x86_64` on an Intel Mac or a Linux client), and an x86_64 app installed on
+ *   the arm64 fleet simulator fails to launch with "needs to be updated by the
+ *   developer to work on this version of iOS". The pin makes the artifact match
+ *   the fleet regardless of where bazel runs (the whole point of RBE).
+ * - PATH includes /usr/sbin:/sbin so genrules that probe `sysctl` (e.g.
+ *   `hw.logicalcpu` for `make -j`) resolve it on the worker.
+ * - `--remote_download_outputs=minimal` keeps the built .ipa in the instance's
+ *   CAS instead of downloading it; the daemon auto-installs it server-side from
+ *   there (driven by the BES stream), so the bytes never round-trip. The printed
+ *   `lim xcode rbe` output tells users to add `--remote_download_outputs=toplevel`
+ *   on the command line when they want the .ipa materialized locally (a
+ *   command-line flag overrides this rc setting).
+ * - `--extra_execution_platforms` is emitted ONLY for non-mac clients: a Linux
+ *   host has no auto-detected darwin execution platform, so the Apple/Swift
+ *   toolchain (exec_compatible_with macos) needs one registered to route
+ *   actions to the mac RBE pool. On a mac it is HARMFUL: it makes bazel run
+ *   exec-config actions on the local host instead of the remote worker, which
+ *   then demand a local Xcode.
+ * - `--modify_execution_info=.*=-no-remote,.*=-no-remote-exec` strips the
+ *   `no-remote`/`no-remote-exec` execution-info tags rules_apple sets on
+ *   bundling/linking/signing actions (in-code on device builds, and via its
+ *   recommended `+no-remote` bazelrc that real iOS repos carry). Under
+ *   --config=limrun every action runs remotely, so any such tag leaves the
+ *   action with no usable strategy ("cannot be executed with any of the
+ *   available strategies: [remote]") and the build fails. That is the exact
+ *   breakage a Linux client (no local Xcode) hits. This is the execution-info
+ *   analog of the --strategy=...=remote overrides above; stripping globally is
+ *   safe because removing a tag an action never had is a no-op.
+ * - A `user.limrun.bazelrc` at the workspace root is try-imported last as a user
+ *   override hook, so callers can extend or override the generated config
+ *   without editing this file or passing flags on the command line.
+ */
+function renderLimrunBazelrc(port, versionKey, isMacClient) {
+    const execPlatform = isMacClient ? '' : ('build:limrun --extra_execution_platforms=@build_bazel_apple_support//platforms:darwin_arm64\n');
+    return `# Generated by lim xcode rbe. Do not edit; rerun the command to refresh.
+build:limrun --remote_executor=grpc://127.0.0.1:${port}
+build:limrun --bes_backend=grpc://127.0.0.1:${port}
+build:limrun --bes_upload_mode=nowait_for_upload_complete
+build:limrun --bes_timeout=60s
+build:limrun --remote_cache=
+build:limrun --remote_default_exec_properties=OSFamily=Darwin
+build:limrun --spawn_strategy=remote
+build:limrun --noremote_local_fallback
+build:limrun --strategy=SwiftCompile=remote
+build:limrun --strategy=Genrule=remote
+build:limrun --modify_execution_info=.*=-no-remote,.*=-no-remote-exec
+build:limrun --xcode_version_config=//.limrun:remote_xcode_config
+build:limrun --xcode_version=${shortVersion(versionKey)}
+build:limrun --ios_multi_cpus=sim_arm64
+build:limrun --remote_download_outputs=minimal
+${execPlatform}build:limrun --action_env=PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+# A user.limrun.bazelrc at the workspace root is try-imported last, so it can
+# extend or override anything above without editing this generated file or
+# passing flags on the command line. A missing file is silently skipped.
+try-import %workspace%/user.limrun.bazelrc
+`;
+}
+/**
+ * Idempotently ensures the workspace .bazelrc try-imports the generated
+ * fragment. Creates .bazelrc when missing. Returns true when the file changed.
+ */
+function ensureTryImport(workspaceDir) {
+    const bazelrcPath = external_path_namespaceObject.join(workspaceDir, '.bazelrc');
+    let current = '';
+    if (external_fs_.existsSync(bazelrcPath)) {
+        current = external_fs_.readFileSync(bazelrcPath, 'utf8');
+        // Match the try-import on a line basis (exact, uncommented) rather than a
+        // raw substring, so a commented-out occurrence (e.g. `# try-import ...`)
+        // doesn't make us skip wiring the active import.
+        const alreadyWired = current.split('\n').some((line) => line.trim() === TRY_IMPORT_LINE);
+        if (alreadyWired) {
+            return false;
+        }
+    }
+    const block = `${TRY_IMPORT_COMMENT}\n${TRY_IMPORT_LINE}\n`;
+    const next = current === '' ? block : `${current.replace(/\n*$/, '\n\n')}${block}`;
+    external_fs_.writeFileSync(bazelrcPath, next);
+    return true;
+}
+/**
+ * Writes .limrun/{BUILD,bazelrc,.gitignore} into the workspace and wires the
+ * try-import. The .gitignore containing "*" makes the directory self-ignoring
+ * so nothing else in the user's repo needs to change.
+ */
+function writeRbeWorkspaceFiles(workspaceDir, xcodeVersionKey, port, isMacClient = process.platform === 'darwin', bazelMajor = detectBazelMajorVersion(workspaceDir)) {
+    const dir = external_path_namespaceObject.join(workspaceDir, LIMRUN_DIR);
+    external_fs_.mkdirSync(dir, { recursive: true });
+    const buildFile = external_path_namespaceObject.join(dir, 'BUILD');
+    const bazelrcFragment = external_path_namespaceObject.join(dir, 'bazelrc');
+    // Load the Xcode rules from apple_support on Bazel 9+, where they are no
+    // longer native globals. On a known Bazel 8 workspace they ARE native (and
+    // loading would fail), so omit the loads.
+    const emitLoads = isBazel9OrLater(bazelMajor);
+    external_fs_.writeFileSync(buildFile, renderXcodeConfigBuild(xcodeVersionKey, emitLoads));
+    external_fs_.writeFileSync(bazelrcFragment, renderLimrunBazelrc(port, xcodeVersionKey, isMacClient));
+    external_fs_.writeFileSync(external_path_namespaceObject.join(dir, '.gitignore'), '*\n');
+    const bazelrcUpdated = ensureTryImport(workspaceDir);
+    return { buildFile, bazelrcFragment, bazelrcUpdated };
+}
+//# sourceMappingURL=rbe-workspace.mjs.map
 ;// CONCATENATED MODULE: ./node_modules/@limrun/api/index.mjs
 // File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
+
+
+
+
+
+
+
 
 
 
@@ -86344,9 +93749,12 @@ async function updateCommentClosed(token, owner, repo, prNumber, platform) {
 
 
 
+
+
 const IS_POST_RUN_STATE = "is-post-run";
 const CLEANUP_LABEL_SELECTOR_STATE = "cleanup-label-selector";
 const src_platform = "ios";
+const supportedPreviewModels = ["iphone", "ipad"];
 function getOptionalInput(name) {
     return getInput(name) || undefined;
 }
@@ -86357,6 +93765,46 @@ function getXcodeProjectConfig() {
         scheme: getOptionalInput("scheme"),
         sdk: getInput("sdk"),
     };
+}
+function getPreviewModel() {
+    const model = (getInput("model") || "iphone").trim().toLowerCase();
+    if (supportedPreviewModels.includes(model)) {
+        return model;
+    }
+    throw new Error(`model must be one of: ${supportedPreviewModels.join(", ")}`);
+}
+function getBuildSettings() {
+    const raw = getInput("build-settings");
+    if (!raw.trim()) {
+        return undefined;
+    }
+    const lines = raw
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    // parseBuildSettingEntries owns the contract (KEY=VALUE parse, structural
+    // validation, dedup, size limits) so it stays in lockstep with the SDK; the
+    // server is authoritative on which keys are allowed. We only add
+    // Actions-specific secret masking, and only for the APP_CONFIG_* namespace
+    // (standard build settings like SWIFT_ACTIVE_COMPILATION_CONDITIONS are not
+    // secret and should stay visible in CI logs).
+    const settings = parseBuildSettingEntries(lines);
+    if (settings) {
+        for (const [key, value] of Object.entries(settings)) {
+            if (key.startsWith("APP_CONFIG_")) {
+                core_setSecret(value);
+            }
+        }
+    }
+    return settings;
+}
+function buildPreviewUrl(consoleUrl, assetName, model) {
+    const baseUrl = consoleUrl.endsWith("/") ? consoleUrl : `${consoleUrl}/`;
+    const url = new URL("preview", baseUrl);
+    url.searchParams.set("asset", assetName);
+    url.searchParams.set("platform", src_platform);
+    url.searchParams.set("model", model);
+    return url.toString();
 }
 function getPreviewLabels(owner, repo, prNumber) {
     return {
@@ -86390,6 +93838,69 @@ async function cleanupXcodeInstances(client, labelSelector) {
         catch (err) {
             warning(`Failed to delete Xcode instance ${instance.metadata.id}: ${err}`);
         }
+    }
+}
+/** Bazel mode applies only when project-path itself is the workspace root
+ *  (matching the documented contract); an ancestor marker (e.g. a monorepo's
+ *  root MODULE.bazel above an xcodebuild app) must not flip the mode. */
+function isBazelWorkspaceRoot(dir) {
+    return ["MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel"].some((marker) => (0,external_fs_.existsSync)((0,external_path_namespaceObject.join)(dir, marker)));
+}
+/** PATH lookup only: actually invoking bazelisk would download a Bazel release. */
+function bazeliskAvailable() {
+    const exts = process.platform === "win32" ? [".exe", ".cmd", ""] : [""];
+    return (process.env.PATH ?? "")
+        .split(process.platform === "win32" ? ";" : ":")
+        .filter(Boolean)
+        .some((dir) => exts.some((ext) => (0,external_fs_.existsSync)((0,external_path_namespaceObject.join)(dir, `bazelisk${ext}`))));
+}
+function runBazelisk(args, cwd) {
+    return new Promise((resolvePromise, reject) => {
+        info(`$ bazelisk ${args.join(" ")}`);
+        const child = (0,external_child_process_namespaceObject.spawn)("bazelisk", args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+        // Bazel writes its progress to stderr; log both streams as info.
+        child.stdout.on("data", (chunk) => logChunk(chunk.toString(), info));
+        child.stderr.on("data", (chunk) => logChunk(chunk.toString(), info));
+        child.on("error", (err) => {
+            reject(err.code === "ENOENT"
+                ? new Error("bazelisk not found on PATH. Install it in a prior step (e.g. bazel-contrib/setup-bazel).")
+                : err);
+        });
+        child.on("close", (code, signal) => {
+            if (code === 0) {
+                resolvePromise();
+            }
+            else if (signal) {
+                // e.g. OOM-killed on a memory-starved runner, or job cancellation.
+                reject(new Error(`bazel build was killed by ${signal}`));
+            }
+            else {
+                reject(new Error(`bazel build failed with exit code ${code}`));
+            }
+        });
+    });
+}
+async function buildWithBazel(xcode, workspaceRoot, target, assetName) {
+    info("Starting remote build execution...");
+    const initial = await retryTransient(() => xcode.startRbe(), { log: info });
+    const status = await waitForRbeRunning(xcode, initial);
+    info(`Remote build execution ready (Xcode ${status.xcodeVersion}).`);
+    // Bind before writing the config so a busy default port (a concurrent job on
+    // the same self-hosted runner) picks a free one instead of failing the job.
+    const tunnel = await xcode.startRbeTunnel({ port: 0 });
+    try {
+        writeRbeWorkspaceFiles(workspaceRoot, status.xcodeVersion, tunnel.address.port);
+        await runBazelisk(["--digest_function=sha256", "build", "--config=limrun", target], workspaceRoot);
+        info(`Uploading the built app as asset "${assetName}"...`);
+        // No retry wrapper: the SDK retries transient errors and the build-record
+        // race internally.
+        const result = await xcode.uploadLatestRbeBuild({ assetName });
+        info(`Uploaded ${result.appName}.`);
+    }
+    finally {
+        // No stopRbe: the instance is deleted right after, which tears the stack
+        // down with it, and a ~20s stop would only slow the job down.
+        tunnel.close();
     }
 }
 async function runPost() {
@@ -86459,6 +93970,8 @@ async function runMain() {
         info(`Ignoring PR action "${action}", nothing to do.`);
         return;
     }
+    const previewModel = getPreviewModel();
+    const buildSettings = getBuildSettings();
     if (!(0,external_fs_.existsSync)(projectPath)) {
         setFailed(`project-path "${projectPath}" does not exist.`);
         return;
@@ -86466,6 +93979,41 @@ async function runMain() {
     if (!(0,external_fs_.statSync)(projectPath).isDirectory()) {
         setFailed(`project-path "${projectPath}" must be a directory.`);
         return;
+    }
+    // A Bazel workspace at project-path switches the build to remote build
+    // execution: bazel runs here on the runner with Apple actions executing on
+    // the instance, so nothing is synced and xcodebuild inputs don't apply.
+    const workspaceRoot = (0,external_path_namespaceObject.resolve)(projectPath);
+    const bazelMode = isBazelWorkspaceRoot(workspaceRoot);
+    const bazelTarget = getOptionalInput("bazel-target");
+    let resolvedBazelTarget;
+    if (bazelTarget && !bazelMode) {
+        setFailed(`bazel-target is set but project-path "${projectPath}" is not a Bazel workspace root ` +
+            "(no MODULE.bazel, WORKSPACE, or WORKSPACE.bazel there).");
+        return;
+    }
+    if (bazelMode) {
+        // Silently dropping explicit xcodebuild config would build a different
+        // artifact than the workflow declares; fail loud instead.
+        const xcodebuildOnly = ["project", "workspace", "scheme"].filter((name) => getOptionalInput(name));
+        if (buildSettings)
+            xcodebuildOnly.push("build-settings");
+        if (xcodebuildOnly.length > 0) {
+            setFailed(`${xcodebuildOnly.join(", ")} only applies to xcodebuild projects, but project-path is a ` +
+                "Bazel workspace. For Bazel builds, configure via BUILD files or user.limrun.bazelrc.");
+            return;
+        }
+        // Resolve the target and check for bazelisk before creating the instance,
+        // so config errors don't cost a full instance boot.
+        resolvedBazelTarget = bazelTarget ?? inferBuildTarget(workspaceRoot) ?? undefined;
+        if (!resolvedBazelTarget) {
+            setFailed("Could not infer a single app target in the Bazel workspace; set the bazel-target input (e.g. //App).");
+            return;
+        }
+        if (!bazeliskAvailable()) {
+            setFailed("bazelisk not found on PATH. Install it in a prior step (e.g. bazel-contrib/setup-bazel).");
+            return;
+        }
     }
     try {
         info("Creating Xcode instance...");
@@ -86479,22 +94027,30 @@ async function runMain() {
         });
         info(`Xcode instance ready: ${xcodeInstance.metadata.id}`);
         const xcode = await client.xcodeInstances.createClient({ instance: xcodeInstance });
-        info(`Syncing project from ${projectPath}...`);
-        await xcode.sync(projectPath, { watch: false, install: false });
-        info(`Building project and uploading asset "${assetName}"...`);
-        const build = xcode.xcodebuild(getXcodeProjectConfig(), { upload: { assetName } });
-        build.command.on("data", (chunk) => logChunk(chunk.toString(), info, "$ "));
-        build.stdout.on("data", (chunk) => logChunk(chunk.toString(), info));
-        build.stderr.on("data", (chunk) => logChunk(chunk.toString(), warning));
-        const result = await build;
-        if (result.exitCode !== 0) {
-            throw new Error(`xcodebuild failed with exit code ${result.exitCode}`);
+        if (resolvedBazelTarget) {
+            await buildWithBazel(xcode, workspaceRoot, resolvedBazelTarget, assetName);
+        }
+        else {
+            info(`Syncing project from ${projectPath}...`);
+            await xcode.sync(projectPath, { watch: false, install: false });
+            info(`Building project and uploading asset "${assetName}"...`);
+            const build = xcode.xcodebuild(getXcodeProjectConfig(), {
+                upload: { assetName },
+                ...(buildSettings && { buildSettings }),
+            });
+            build.command.on("data", (chunk) => logChunk(chunk.toString(), info, "$ "));
+            build.stdout.on("data", (chunk) => logChunk(chunk.toString(), info));
+            build.stderr.on("data", (chunk) => logChunk(chunk.toString(), warning));
+            const result = await build;
+            if (result.exitCode !== 0) {
+                throw new Error(`xcodebuild failed with exit code ${result.exitCode}`);
+            }
         }
     }
     finally {
         await cleanupXcodeInstances(client, labelSelector);
     }
-    const previewUrl = `${consoleUrl}/preview?asset=${encodeURIComponent(assetName)}&platform=${src_platform}`;
+    const previewUrl = buildPreviewUrl(consoleUrl, assetName, previewModel);
     info(`Preview URL: ${previewUrl}`);
     setOutput("preview-url", previewUrl);
     setOutput("asset-name", assetName);
